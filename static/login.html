@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登入 — YouTube 點歌台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="auth-page">
+  <form id="auth-form" class="auth-card">
+    <h1>🎵 YouTube 點歌台</h1>
+    <div class="tabs">
+      <button type="button" data-mode="login" class="active">登入</button>
+      <button type="button" data-mode="register">註冊</button>
+    </div>
+    <label>帳號
+      <input id="username" autocomplete="username" maxlength="20" required>
+    </label>
+    <label>密碼
+      <input id="password" type="password" autocomplete="current-password" maxlength="128" required>
+    </label>
+    <label id="confirm-row" class="hidden">確認密碼
+      <input id="confirm" type="password" autocomplete="new-password" maxlength="128">
+    </label>
+    <p id="hint" class="hint hidden">帳號 3~20 個中英文、數字或底線；密碼至少 6 個字元</p>
+    <p id="error" class="form-error"></p>
+    <button id="submit" type="submit">登入</button>
+  </form>
+  <script src="/login.js"></script>
+</body>
+</html>

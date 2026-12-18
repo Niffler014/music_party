@@ -1,0 +1,9 @@
+# 執行時產生的帳號資料（含密碼雜湊），不上傳
+users.json
+users.json.tmp
+
+# 本機設定與暫存
+.claude/
+__pycache__/
+*.pyc
+Project.zip

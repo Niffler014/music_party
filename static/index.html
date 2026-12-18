@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>YouTube 點歌台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>🎵 YouTube 點歌台</h1>
+    <div class="meta">
+      <span id="status" class="status off">連線中…</span>
+      <span>線上 <b id="online">0</b> 人</span>
+      <span>👤 <b id="me">…</b></span>
+      <button id="logout" class="ghost">登出</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="stage">
+      <form id="add-form">
+        <input id="url" placeholder="貼上 YouTube 連結，例如 https://www.youtube.com/watch?v=..." autocomplete="off">
+        <button type="submit">點歌</button>
+      </form>
+      <div class="player-wrap">
+        <div id="player"></div>
+        <div id="idle" class="idle">目前沒有歌曲，快來點歌吧！</div>
+      </div>
+      <div class="now">
+        <div>
+          <div class="label">正在播放</div>
+          <div id="now-title" class="now-title">—</div>
+          <div id="now-by" class="by"></div>
+        </div>
+        <button id="skip" disabled>下一首 ⏭</button>
+      </div>
+    </section>
+
+    <aside>
+      <h2>播放清單 <span id="count" class="badge">0</span></h2>
+      <ol id="queue"></ol>
+    </aside>
+  </main>
+
+  <div id="toasts"></div>
+  <script src="/app.js"></script>
+  <script src="https://www.youtube.com/iframe_api"></script>
+</body>
+</html>
