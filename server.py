@@ -71,6 +71,7 @@ class Logger:
     """多條執行緒同時 print 會互相穿插，所以加鎖；並印出是哪條執行緒"""
     _lock = threading.Lock()
 
+    # 印出帶有時間和執行緒名稱的日誌。
     @classmethod
     def log(cls, msg):
         with cls._lock:
@@ -89,11 +90,13 @@ class ServerWebSocket(WebSocketConnection):
     MASK_OUTGOING = False
     MAX_FRAME = 64 * 1024        # 避免惡意的超大封包
 
+    # 保存已連線的 socket、對方位址和登入帳號。
     def __init__(self, conn, addr, user):
         super().__init__(conn)
         self.addr = f"{addr[0]}:{addr[1]}"
         self.user = user          # 之後點歌、切歌都用登入的帳號名稱，不能自己亂填
 
+    # 回覆升級協定的 HTTP 標頭，建立伺服器端 WebSocket 物件。
     @classmethod
     def accept(cls, conn, addr, key, user):
         """
@@ -116,6 +119,7 @@ class Song:
     by: str
     title: str = "讀取標題中…"
 
+    # 把歌曲物件轉成可放入 JSON 的字典。
     def to_dict(self):
         return asdict(self)
 
@@ -125,6 +129,7 @@ class YouTube:
     VIDEO_ID_RE = re.compile(r"[\w-]{11}")
     URL_RE = re.compile(r"(?:[?&]v=|youtu\.be/|/shorts/|/embed/|/live/)([\w-]{11})")
 
+    # 從支援的 YouTube 連結或直接輸入的識別碼取得影片 ID。
     @classmethod
     def parse_video_id(cls, text):
         """支援 watch?v=、youtu.be/、shorts/、embed/、live/ 或直接貼 11 碼 ID"""
@@ -134,6 +139,7 @@ class YouTube:
         m = cls.URL_RE.search(text)
         return m.group(1) if m else None
 
+    # 向 YouTube 查詢影片標題，查詢失敗時使用預設標題。
     @staticmethod
     def fetch_title(vid):
         """用 YouTube oEmbed API 取得影片標題（會連網路，要在背景執行緒呼叫）"""
@@ -152,6 +158,7 @@ class Room:
     """一間房的共享狀態：線上的人、正在播的歌、待播清單"""
     CODE_RE = re.compile("[0-9]{4}")
 
+    # 設定房號及空房規則，初始化房間的播放與連線狀態。
     def __init__(self, code=None, reset_when_empty=False):
         self.code = code                       # None 代表公頻
         self.reset_when_empty = reset_when_empty
@@ -163,15 +170,18 @@ class Room:
         self.queue = []          # 待播的 Song
         self._next_uid = 1
 
+    # 檢查房號是否恰好由四位數字組成。
     @classmethod
     def is_valid_code(cls, code):
         return code is not None and cls.CODE_RE.fullmatch(code) is not None
 
+    # 回傳房間名稱，公頻使用固定名稱。
     @property
     def name(self):
         return f"房間 {self.code}" if self.code is not None else "公頻"
 
     # ---------- 客戶端管理 ----------
+    # 將連線加入房間並廣播更新後的房間狀態。
     def join(self, ws):
         with self.lock:
             self.clients.add(ws)
@@ -179,6 +189,7 @@ class Room:
         log(f"{ws.user}（{ws.addr}）加入{self.name}，線上 {n} 人")
         self.broadcast_state()
 
+    # 移除連線並更新房間狀態，依設定清空無人的編號房間。
     def leave(self, ws):
         with self.lock:
             # 心跳與連線結束的流程都可能呼叫 leave，已移除的連線直接略過。
@@ -195,23 +206,27 @@ class Room:
         log(f"{ws.addr} 離開{self.name}，線上 {n} 人")
         self.broadcast_state()
 
+    # 複製目前的連線名單，讓後續網路傳送可以在鎖外處理。
     def _client_list(self):
         # 先在鎖內複製一份名單，送資料時不持有鎖，
         # 避免某個客戶端網路很慢時卡住其他所有執行緒
         with self.lock:
             return list(self.clients)
 
+    # 把指定訊息送給同房的人，並移除傳送失敗的連線。
     def broadcast(self, obj):
         for ws in self._client_list():
             if not ws.send_json(obj):
                 self.leave(ws)
 
+    # 對同房連線送出心跳，移除已無法傳送的連線。
     def ping_all(self):
         """心跳：ping 送不出去代表連線已斷，把他移出房間"""
         for ws in self._client_list():
             if not ws.ping():
                 self.leave(ws)
 
+    # 取得目前歌曲、播放進度、待播清單和在線人數。
     def snapshot(self):
         with self.lock:
             cur = None
@@ -225,18 +240,22 @@ class Room:
                 "online": len(self.clients),
             }
 
+    # 將最新的完整房間狀態送給同房的人。
     def broadcast_state(self):
         self.broadcast(self.snapshot())
 
+    # 將一則提示文字包成通知並送給同房的人。
     def notice(self, text):
         self.broadcast({"type": "notice", "text": text})
 
     # ---------- 播放清單操作 ----------
+    # 設定正在播放的歌曲，並記下這首歌的起播時間。
     def _play(self, song):
         """呼叫前必須已持有 self.lock"""
         self.current = song
         self.started_at = time.monotonic()
 
+    # 將歌曲排入待播清單或立即播放，再背景查詢標題。
     def add(self, vid, by):
         with self.lock:
             if len(self.queue) >= MAX_QUEUE:
@@ -255,6 +274,7 @@ class Room:
         self.broadcast_state()
         return song
 
+    # 查詢並更新歌曲標題，成功時通知同房的人。
     def _load_title(self, song):
         """在 Title 執行緒中執行"""
         title = YouTube.fetch_title(song.vid)
@@ -262,6 +282,7 @@ class Room:
         if self.set_title(song, title):
             self.notice(f"{song.by} 點了「{title}」")
 
+    # 確認回報的是目前歌曲後，播放下一首或結束播放。
     def advance(self, uid):
         """
         只有當「目前播放的歌」就是 uid 時才換下一首。
@@ -278,6 +299,7 @@ class Room:
         self.broadcast_state()
         return finished
 
+    # 按歌曲識別碼刪除待播歌曲，清單有變動時廣播。
     def remove(self, uid):
         with self.lock:
             before = len(self.queue)
@@ -286,6 +308,7 @@ class Room:
         if changed:
             self.broadcast_state()
 
+    # 將指定的待播歌曲移到清單最前面並廣播。
     def move_top(self, uid):
         with self.lock:
             # 先確認歌曲仍在清單中，避免用過時的 uid 移動其他歌曲。
@@ -295,6 +318,7 @@ class Room:
             self.queue.insert(0, self.queue.pop(idx))
         self.broadcast_state()
 
+    # 歌曲仍在房間內時才更新標題並廣播狀態。
     def set_title(self, song, title):
         with self.lock:
             # 查標題期間，歌曲可能已移除或因房間清空而消失。
@@ -308,11 +332,13 @@ class Room:
 class RoomManager:
     """依房號管理所有房間；公頻（房號 None）一直存在，其他房間有人加入時才建立"""
 
+    # 建立共用房間表及預設的公頻。
     def __init__(self):
         self.lock = threading.Lock()
         # 預先建立公頻。它使用預設設定，因此最後一人離開時仍保留播放狀態。
         self.rooms = {None: Room()}
 
+    # 依房號取得房間，第一次使用該房號才建立。
     def get(self, code):
         # 多人同時加入新房號時，只建立一個共用的房間。
         with self.lock:
@@ -320,11 +346,13 @@ class RoomManager:
                 self.rooms[code] = Room(code, reset_when_empty=True)
             return self.rooms[code]
 
+    # 複製房間清單，供背景執行緒安全地逐一處理。
     def all(self):
         # 先複製房間清單，避免 ping 時卡住正在加入新房間的人。
         with self.lock:
             return list(self.rooms.values())
 
+    # 對所有房間執行心跳檢查。
     def ping_all(self):
         for room in self.all():
             room.ping_all()
@@ -336,6 +364,7 @@ class RoomManager:
 class Auth:
     USERNAME_RE = re.compile(r"[\w]{3,20}")   # 3~20 個中英文、數字或底線
 
+    # 讀取本機帳號資料，並初始化登入狀態及失敗紀錄。
     def __init__(self, path):
         self.path = path
         self.lock = threading.Lock()
@@ -347,10 +376,12 @@ class Auth:
         except FileNotFoundError:
             self.users = {}
 
+    # 使用指定的鹽和 PBKDF2 計算密碼雜湊。
     @staticmethod
     def hash_password(password, salt):
         return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ROUNDS)
 
+    # 先寫暫存檔，再替換正式的帳號資料檔。
     def _save(self):
         """呼叫前必須已持有 self.lock。先寫暫存檔再改名，寫到一半當機也不會弄壞原檔"""
         tmp = self.path + ".tmp"
@@ -358,6 +389,7 @@ class Auth:
             json.dump(self.users, f, ensure_ascii=False, indent=2)
         os.replace(tmp, self.path)
 
+    # 檢查註冊資料，成功時儲存帳號和密碼雜湊。
     def register(self, username, password):
         """成功回傳 None，失敗回傳錯誤訊息"""
         if not self.USERNAME_RE.fullmatch(username):
@@ -375,6 +407,7 @@ class Auth:
         log(f"新帳號註冊：{username}")
         return None
 
+    # 判斷同一個 IP 在限制時間內是否已輸錯太多次。
     def _too_many_fails(self, ip):
         now = time.time()
         with self.lock:
@@ -383,6 +416,7 @@ class Auth:
             self.fails[ip] = recent
             return len(recent) >= MAX_FAILS
 
+    # 核對帳號和密碼；登入成功後建立可供後續請求使用的憑證。
     def login(self, username, password, ip):
         """成功回傳 (token, None)，失敗回傳 (None, 錯誤訊息)"""
         if self._too_many_fails(ip):
@@ -407,6 +441,7 @@ class Auth:
         log(f"{username} 登入（{ip}）")
         return token, None
 
+    # 查出有效登入憑證對應的帳號，並移除已過期的憑證。
     def user_of(self, token):
         """用 token 查是哪個帳號；無效或過期回傳 None"""
         if not token:
@@ -421,6 +456,7 @@ class Auth:
                 return None
             return s[0]
 
+    # 移除登入憑證，讓後續請求須重新登入。
     def logout(self, token):
         with self.lock:
             s = self.sessions.pop(token, None)
@@ -432,6 +468,7 @@ class Auth:
 # HTTP：請求與回應
 # ====================================================================
 class HttpRequest:
+    # 保存請求資料，並把網址拆成路徑及查詢參數。
     def __init__(self, method, target, headers, body):
         self.method = method
         self.target = target                        # 原始網址，例如 /?room=0042
@@ -442,6 +479,7 @@ class HttpRequest:
         self.headers = headers                      # 標頭名稱一律轉小寫
         self.body = body
 
+    # 從連線讀取並解析一個 HTTP 請求。
     @classmethod
     def read(cls, conn):
         """從 socket 讀一個 HTTP 請求；格式錯誤或太大回傳 None"""
@@ -477,10 +515,12 @@ class HttpRequest:
             body += chunk
         return cls(parts[0], parts[1], headers, body[:length])
 
+    # 判斷這筆請求是否要升級成 WebSocket。
     @property
     def is_websocket(self):
         return self.headers.get("upgrade", "").lower() == "websocket"
 
+    # 從 Cookie 標頭取得指定名稱的值。
     def cookie(self, name):
         for item in self.headers.get("cookie", "").split(";"):
             k, _, v = item.strip().partition("=")
@@ -488,10 +528,12 @@ class HttpRequest:
                 return v
         return None
 
+    # 取得請求所帶的 sid 登入憑證。
     @property
     def session_token(self):
         return self.cookie("sid")
 
+    # 將請求本文解讀為 JSON 資料。
     def json(self):
         return json.loads(self.body.decode("utf-8") or "{}")
 
@@ -499,25 +541,30 @@ class HttpRequest:
 class HttpResponse:
     TEXT = "text/plain; charset=utf-8"
 
+    # 保存回應狀態、本文、內容類型及額外標頭。
     def __init__(self, status, body=b"", ctype=TEXT, headers=()):
         self.status = status
         self.body = body
         self.ctype = ctype
         self.headers = list(headers)
 
+    # 建立帶有 JSON 本文的 HTTP 回應。
     @classmethod
     def json(cls, status, obj, headers=()):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         return cls(status, body, "application/json; charset=utf-8", headers)
 
+    # 建立指向另一個網址的 HTTP 重新導向回應。
     @classmethod
     def redirect(cls, location):
         return cls("302 Found", headers=[f"Location: {location}"])
 
+    # 建立找不到路徑或資源時的 404 回應。
     @classmethod
     def not_found(cls):
         return cls("404 Not Found", b"404 Not Found")
 
+    # 把狀態列、標頭和本文寫入連線。
     def send(self, conn):
         head = (f"HTTP/1.1 {self.status}\r\nContent-Type: {self.ctype}\r\n"
                 f"Content-Length: {len(self.body)}\r\nConnection: close\r\n")
@@ -532,14 +579,17 @@ class HttpResponse:
 class ApiHandler:
     """/api/me、/api/register、/api/login、/api/logout"""
 
+    # 保存帳號管理物件，供各 API 共用。
     def __init__(self, auth):
         self.auth = auth
 
+    # 產生用來設定或清除 sid 的 Set-Cookie 標頭。
     @staticmethod
     def session_cookie(token, max_age):
         # HttpOnly：JavaScript 讀不到，就算有 XSS 也偷不走；SameSite=Lax：別的網站發的 POST 不會帶上
         return f"Set-Cookie: sid={token}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax"
 
+    # 依路徑和請求內容處理帳號 API。
     def handle(self, req, addr):
         if req.route == "/api/me":
             return self._me(req)
@@ -562,16 +612,19 @@ class ApiHandler:
             # 註冊完直接幫他登入
         return self._login(username, password, addr[0])
 
+    # 查詢目前登入的使用者名稱。
     def _me(self, req):
         user = self.auth.user_of(req.session_token)
         if user:
             return HttpResponse.json("200 OK", {"user": user})
         return HttpResponse.json("401 Unauthorized", {"error": "尚未登入"})
 
+    # 讓目前的登入憑證失效，並清除瀏覽器的登入 Cookie。
     def _logout(self, req):
         self.auth.logout(req.session_token)
         return HttpResponse.json("200 OK", {"ok": True}, [self.session_cookie("", 0)])
 
+    # 核對登入資料，成功時回傳使用者帳號並設定 Cookie。
     def _login(self, username, password, ip):
         token, err = self.auth.login(username, password, ip)
         if err:
@@ -585,10 +638,12 @@ class StaticFileHandler:
     MIME = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
             ".js": "application/javascript; charset=utf-8"}
 
+    # 保存靜態檔案目錄以及用來查詢登入狀態的物件。
     def __init__(self, static_dir, auth):
         self.static_dir = static_dir
         self.auth = auth
 
+    # 依登入狀態導向合適頁面，或回傳對應的靜態檔案。
     def handle(self, req):
         path = urllib.parse.unquote(req.route)
         # 從房間網址進站時，登入前後都保留有效的房號。
@@ -614,10 +669,12 @@ class StaticFileHandler:
 class WebSocketHandler:
     """/ws：檢查房號、來源與登入狀態，握手成功後這條連線就交給 PlayerSession"""
 
+    # 保存登入與房間管理物件，供連線時查詢。
     def __init__(self, auth, rooms):
         self.auth = auth
         self.rooms = rooms
 
+    # 驗證升級請求、房號和登入狀態，再讓使用者進入指定房間。
     def handle(self, conn, addr, req):
         """回傳 HttpResponse 代表拒絕連線；成功時會一直處理到連線結束，回傳 None"""
         if req.route != "/ws":
@@ -646,6 +703,7 @@ class WebSocketHandler:
 class PlayerSession:
     """一位使用者在某個房間裡的連線：持續接收他的指令，交給 Room 處理"""
 
+    # 保存使用者連線和房間，並設定各播放指令的處理方法。
     def __init__(self, ws, room):
         self.ws = ws
         self.room = room
@@ -658,6 +716,7 @@ class PlayerSession:
             "top": self.on_top,
         }
 
+    # 讓使用者加入房間並持續接收指令，連線結束時離開房間。
     def run(self):
         self.room.join(self.ws)
         try:
@@ -672,6 +731,7 @@ class PlayerSession:
         finally:
             self.room.leave(self.ws)
 
+    # 依訊息類型呼叫對應的播放操作。
     def dispatch(self, msg):
         kind = msg.get("type")
         handler = self.handlers.get(kind)
@@ -680,10 +740,12 @@ class PlayerSession:
         else:
             self.error(f"未知的指令：{kind}")
 
+    # 只對送出指令的使用者回傳錯誤訊息。
     def error(self, text):
         # 指令錯誤只回給送出指令的連線。
         self.ws.send_json({"type": "error", "text": text})
 
+    # 解析使用者的 YouTube 網址，將有效歌曲加到所在房間。
     def on_add(self, msg):
         # 先限制輸入長度，再從各種 YouTube 網址取出影片 ID。
         vid = YouTube.parse_video_id(str(msg.get("url", ""))[:300])
@@ -694,17 +756,21 @@ class PlayerSession:
         else:
             log(f"{self.ws.user} 點歌 {vid}")
 
+    # 請房間切到下一首，成功後通知其他同房使用者。
     def on_skip(self, msg):
         finished = self.room.advance(msg.get("uid"))
         if finished:
             self.room.notice(f"{self.ws.user} 切掉了「{finished.title}」")
 
+    # 收到影片播完或播放出錯的回報後，請房間換歌。
     def on_ended(self, msg):             # 瀏覽器回報播完（或影片無法播放）
         self.room.advance(msg.get("uid"))
 
+    # 從目前房間的待播清單刪除指定歌曲。
     def on_remove(self, msg):
         self.room.remove(msg.get("uid"))
 
+    # 將指定待播歌曲移到目前房間的清單最前面。
     def on_top(self, msg):
         self.room.move_top(msg.get("uid"))
 
@@ -713,6 +779,7 @@ class PlayerSession:
 # MusicServer：監聽、開執行緒、分派請求
 # ====================================================================
 class MusicServer:
+    # 設定監聽位址，並建立登入、房間和請求處理物件。
     def __init__(self, host=HOST, port=PORT, static_dir=STATIC_DIR, users_file=USERS_FILE):
         self.host = host
         self.port = port
@@ -723,6 +790,7 @@ class MusicServer:
         self.static = StaticFileHandler(static_dir, self.auth)
         self.websocket = WebSocketHandler(self.auth, self.rooms)
 
+    # 啟動 TCP 監聽和背景心跳，持續接收並分派新連線。
     def serve_forever(self):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -746,12 +814,14 @@ class MusicServer:
         finally:
             srv.close()
 
+    # 定期要求房間管理物件檢查各房間的連線。
     def _heartbeat_loop(self):
         """在 Heartbeat 執行緒中執行：定時 ping，送不出去代表連線已斷"""
         while True:
             time.sleep(HEARTBEAT_SEC)
             self.rooms.ping_all()
 
+    # 讀取單一連線的請求，交給對應處理器後清理連線。
     def _handle_client(self, conn, addr):
         """在 Client 執行緒中執行：讀一個請求，依種類交給對應的 Handler"""
         try:
@@ -772,6 +842,7 @@ class MusicServer:
         finally:
             conn.close()
 
+    # 取得可提供給同一區域網路使用者的本機 IP 位址。
     @staticmethod
     def lan_ip():
         """查本機在區網中的 IP，方便同學用手機連進來（UDP connect 不會真的送封包）"""

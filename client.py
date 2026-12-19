@@ -46,12 +46,14 @@ ROOM_CODE_RE = re.compile("[0-9]{4}")
 class Console:
     _lock = threading.Lock()
 
+    # 顯示一般指令結果，並鎖住輸出以避免文字交錯。
     @classmethod
     def show(cls, text):
         """主執行緒印出指令結果。兩條執行緒都會印東西，加鎖避免字句交錯"""
         with cls._lock:
             print(text, flush=True)
 
+    # 即時顯示伺服器通知，印完後補回輸入提示。
     @classmethod
     def notify(cls, text):
         """
@@ -66,10 +68,12 @@ class Console:
 # HTTP：登入 / 註冊
 # ====================================================================
 class HttpClient:
+    # 保存 HTTP 請求所用的伺服器位址和埠號。
     def __init__(self, host, port):
         self.host = host
         self.port = port
 
+    # 送出一筆 HTTP 請求並讀回狀態碼、標頭和本文。
     def request(self, method, path, body=b"", headers=None):
         """
         用原始 socket 送一個 HTTP 請求，回傳 (狀態碼, 標頭 dict, 內容)。
@@ -110,15 +114,18 @@ class HttpClient:
             resp_headers[k.strip().lower()] = v.strip()
         return status, resp_headers, resp_body
 
+    # 將資料編成 JSON，並用 POST 送到指定路徑。
     def post_json(self, path, obj):
         body = json.dumps(obj).encode("utf-8")
         return self.request("POST", path, body, {"Content-Type": "application/json"})
 
 
 class LoginPrompt:
+    # 保存登入和註冊時使用的 HTTP 客戶端。
     def __init__(self, http):
         self.http = http
 
+    # 從伺服器的 Set-Cookie 標頭取出登入憑證。
     @staticmethod
     def parse_sid(headers):
         """從「Set-Cookie: sid=<token>; Path=/; ...」取出 token"""
@@ -127,6 +134,7 @@ class LoginPrompt:
         k, _, v = first.partition("=")
         return v if k.strip() == "sid" and v else None
 
+    # 讀取使用者輸入的密碼，終端機中會隱藏文字。
     @staticmethod
     def ask_password(prompt):
         """在命令提示字元輸入密碼時不顯示在畫面上；若輸入是從檔案導入的（測試用）就改用一般 input"""
@@ -134,6 +142,7 @@ class LoginPrompt:
             return getpass.getpass(prompt)
         return input(prompt)
 
+    # 反覆提示登入或註冊，直到取得帳號和登入憑證。
     def run(self):
         """讓使用者選擇登入或註冊，成功回傳 (帳號, token)，失敗就重來"""
         while True:
@@ -167,6 +176,7 @@ class ClientWebSocket(WebSocketConnection):
     # 共用的 WebSocket 基底類別會依這個設定，替送出的 frame 加遮罩。
     MASK_OUTGOING = True
 
+    # 帶著登入憑證和房號建立 WebSocket 連線。
     @classmethod
     def connect(cls, host, port, token, room_query=""):
         """
@@ -213,6 +223,7 @@ class ClientWebSocket(WebSocketConnection):
         # 保留握手後已收到的資料，讓下一次讀取能接著解析第一個 frame。
         return cls(sock, leftover)
 
+    # 傳送正常關閉訊息並釋放連線，讓接收執行緒停止等待。
     def close(self):
         """送出 close frame（狀態碼 1000 = 正常關閉），再關掉 socket"""
         # !H 把狀態碼寫成兩個位元組，使用網路位元組順序（高位元組在前）。
@@ -229,11 +240,13 @@ class ClientWebSocket(WebSocketConnection):
 # Playlist：兩條執行緒共用的播放清單狀態
 # ====================================================================
 class Playlist:
+    # 初始化播放狀態和保護共用資料的鎖。
     def __init__(self):
         self.lock = threading.Lock()
         self.state = None          # 伺服器最新廣播的播放清單狀態
         self.playing_uid = None    # 目前播放的歌的 uid，用來判斷「換歌了」
 
+    # 存入最新的房間狀態，並回報是否初次收到或已換歌。
     def update(self, msg):
         """存下新的狀態，回傳 (是不是第一次收到, 正在播的歌有沒有換)"""
         cur = msg.get("current")
@@ -247,10 +260,12 @@ class Playlist:
             self.playing_uid = new_uid
         return first, changed
 
+    # 讀取目前播放的歌曲識別碼，供切歌指令使用。
     def current_uid(self):
         with self.lock:
             return self.playing_uid
 
+    # 把畫面上的待播編號換成對應的歌曲資料。
     def song_at(self, index_text):
         """使用者輸入的是清單上的編號（1, 2, 3…），找出對應的歌（裡面有伺服器認得的 uid）"""
         try:
@@ -263,6 +278,7 @@ class Playlist:
         # 顯示給使用者的編號從 1 開始，Python 清單索引則從 0 開始。
         return queue[i - 1] if 1 <= i <= len(queue) else None
 
+    # 將目前歌曲、待播歌曲及在線人數整理成終端機文字。
     def format(self):
         with self.lock:
             # 先在鎖內取得同一份狀態，後面組字串時就無須占住鎖。
@@ -295,6 +311,7 @@ class MusicClient:
   help         顯示這份說明
   quit         離開"""
 
+    # 初始化房號、播放清單，並設定各指令的處理方法。
     def __init__(self, host, port, room_code=None):
         self.host = host
         self.port = port
@@ -318,10 +335,12 @@ class MusicClient:
             for name in names:
                 self.commands[name] = method
 
+    # 回傳顯示用的房間名稱，未指定房號時顯示公頻。
     @property
     def room_name(self):
         return f"房間 {self.room_code}" if self.room_code is not None else "公頻"
 
+    # 完成登入與連線，啟動接收執行緒後處理鍵盤指令。
     def run(self):
         Console.show(f"YouTube 點歌系統 — {self.room_name}（伺服器 {self.host}:{self.port}）")
         try:
@@ -351,6 +370,7 @@ class MusicClient:
         Console.show("\n已離線，再見！")
 
     # ---------- Receiver 執行緒 ----------
+    # 持續接收伺服器訊息，意外斷線時提示使用者。
     def receive_loop(self):
         """在 Receiver 執行緒中執行：一直等伺服器送訊息過來"""
         try:
@@ -366,6 +386,7 @@ class MusicClient:
             self.running = False
             Console.notify("[系統] 和伺服器的連線中斷了，按 Enter 結束程式")
 
+    # 依訊息類型更新播放狀態或顯示提示。
     def on_message(self, msg):
         kind = msg.get("type")
         if kind == "state":
@@ -384,6 +405,7 @@ class MusicClient:
             Console.notify(f"[錯誤] {msg.get('text')}")
 
     # ---------- 主執行緒：指令 ----------
+    # 拆解指令和參數，呼叫對應方法或結束程式。
     def run_command(self, line):
         """處理使用者輸入的一行指令；回傳 False 代表要結束程式"""
         # 只在第一個空格切開，保留後面完整的指令參數。
@@ -401,12 +423,15 @@ class MusicClient:
             Console.show(f"不認得「{cmd}」，輸入 help 看指令列表")
         return True
 
+    # 顯示命令列支援的指令與用法。
     def cmd_help(self, arg):
         Console.show(self.HELP)
 
+    # 顯示正在播放的歌曲和待播清單。
     def cmd_ls(self, arg):
         Console.show(self.playlist.format())
 
+    # 將使用者輸入的 YouTube 網址送到伺服器點歌。
     def cmd_add(self, arg):
         if arg:
             # 把使用者輸入的網址交給伺服器解析並加入目前房間的清單。
@@ -414,6 +439,7 @@ class MusicClient:
         else:
             Console.show("用法：add <YouTube 網址>")
 
+    # 請伺服器切掉目前正在播放的歌曲。
     def cmd_skip(self, arg):
         # 送出目前歌曲的 uid，避免多人同時切歌時跳過下一首。
         uid = self.playlist.current_uid()
@@ -422,6 +448,7 @@ class MusicClient:
         else:
             self.ws.send_json({"type": "skip", "uid": uid})
 
+    # 查找待播歌曲，查不到時顯示指令用法。
     def _queue_song_or_usage(self, cmd, arg):
         # 畫面上的順序可能改變，先把使用者輸入的編號換成歌曲資料。
         song = self.playlist.song_at(arg)
@@ -429,6 +456,7 @@ class MusicClient:
             Console.show(f"用法：{cmd} <待播清單編號>，可以先用 ls 查編號")
         return song
 
+    # 請伺服器從待播清單移除指定歌曲。
     def cmd_rm(self, arg):
         song = self._queue_song_or_usage("rm", arg)
         if song:
@@ -436,6 +464,7 @@ class MusicClient:
             self.ws.send_json({"type": "remove", "uid": song["uid"]})
             Console.show(f"已刪除「{song['title']}」")
 
+    # 請伺服器把指定歌曲移到待播清單最前面。
     def cmd_top(self, arg):
         song = self._queue_song_or_usage("top", arg)
         if song:
@@ -443,6 +472,7 @@ class MusicClient:
             self.ws.send_json({"type": "top", "uid": song["uid"]})
             Console.show(f"已把「{song['title']}」移到最前面")
 
+    # 用預設瀏覽器開啟同一個房間的播放器頁面。
     def cmd_web(self, arg):
         # 瀏覽器使用自己的登入 Cookie，因此網址只帶房號。
         url = f"http://{self.host}:{self.port}/{self.room_query}"

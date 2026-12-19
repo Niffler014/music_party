@@ -11,6 +11,7 @@
 const $ = (s) => document.querySelector(s);
 
 class Room {
+  // 從網址取得有效房號，並組出連線會使用的查詢字串。
   constructor(search) {
     // 從網址讀取房號，讓重新整理和斷線重連都回到同一間。
     const codes = new URLSearchParams(search).getAll('room');
@@ -19,16 +20,19 @@ class Room {
     this.query = this.code ? `?room=${this.code}` : '';
   }
 
+  // 回傳顯示用的公頻或房間名稱。
   get name() {
     return this.code ? `房間 ${this.code}` : '公頻';
   }
 }
 
 class Toaster {
+  // 保存放置通知的網頁容器。
   constructor(container) {
     this.container = container;
   }
 
+  // 在頁面顯示一則短暫的普通提示或錯誤訊息。
   show(text, isError = false) {
     const el = document.createElement('div');
     el.className = 'toast' + (isError ? ' err' : '');
@@ -40,11 +44,13 @@ class Toaster {
 }
 
 class Connection {
+  // 保存應用程式參照，並初始化 WebSocket 欄位。
   constructor(app) {
     this.app = app;
     this.ws = null;
   }
 
+  // 連到目前房間，接收伺服器訊息並安排斷線重連。
   connect() {
     const app = this.app;
     if (app.leavingPage) return;
@@ -65,6 +71,7 @@ class Connection {
     };
   }
 
+  // 在連線可用時把操作轉成 JSON 傳給伺服器。
   send(obj) {
     if (this.app.leavingPage) return;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -74,10 +81,12 @@ class Connection {
     }
   }
 
+  // 關閉目前的 WebSocket 連線。
   close() {
     if (this.ws) this.ws.close();
   }
 
+  // 更新畫面上的連線狀態提示。
   setStatus(on) {
     const el = $('#status');
     el.className = 'status ' + (on ? 'on' : 'off');
@@ -86,6 +95,7 @@ class Connection {
 }
 
 class Player {
+  // 保存播放器狀態和手動續播按鈕。
   constructor(app) {
     this.app = app;
     this.yt = null;
@@ -95,6 +105,7 @@ class Player {
   }
 
   // iframe_api 載入完成後呼叫（見檔案最後的 window.onYouTubeIframeAPIReady）
+  // 建立 YouTube 播放器，綁定播完、錯誤及自動播放事件。
   init() {
     const app = this.app;
     this.yt = new YT.Player('player', {
@@ -119,6 +130,7 @@ class Player {
     });
   }
 
+  // 依房間狀態停止影片，或從房間目前進度載入歌曲。
   sync(resume = false) {
     const app = this.app;
     if (!this.ready || app.leavingPage) return;
@@ -144,11 +156,13 @@ class Player {
 }
 
 class QueueView {
+  // 取得畫面上用來顯示待播歌曲的清單。
   constructor(app) {
     this.app = app;
     this.list = $('#queue');
   }
 
+  // 更新在線人數、目前歌曲和完整待播清單。
   render(s) {
     $('#online').textContent = s.online;
     $('#count').textContent = s.queue.length;
@@ -166,6 +180,7 @@ class QueueView {
     s.queue.forEach((song, i) => this.list.append(this.renderSong(song, i)));
   }
 
+  // 建立單首待播歌曲的畫面和置頂、移除按鈕。
   renderSong(song, i) {
     const li = document.createElement('li');
     li.innerHTML = `
@@ -188,6 +203,7 @@ class QueueView {
 }
 
 class App {
+  // 建立房間、連線、播放器與清單等頁面物件。
   constructor() {
     this.room = new Room(location.search);
     this.state = null;          // 伺服器最新廣播的狀態
@@ -199,6 +215,7 @@ class App {
     this.queueView = new QueueView(this);
   }
 
+  // 顯示房間資訊並綁定操作，確認登入後開始連線。
   start() {
     if (this.room.code) {
       $('#room-name').textContent = this.room.name;
@@ -210,6 +227,7 @@ class App {
 
   // ---------- 登入狀態 ----------
   // 伺服器用 Cookie 認人，這裡只是把帳號名稱顯示出來；沒登入就回登入頁
+  // 讀取登入帳號，未登入時導向登入頁並保留房號。
   async checkLogin() {
     try {
       const res = await fetch('/api/me');
@@ -222,18 +240,21 @@ class App {
     return true;
   }
 
+  // 呼叫登出 API，完成後回到登入頁。
   async logout() {
     await fetch('/api/logout', { method: 'POST' });
     location.href = '/login.html';
   }
 
   // ---------- 伺服器訊息 ----------
+  // 依伺服器訊息類型更新畫面或顯示提示。
   onMessage(msg) {
     if (msg.type === 'state') this.setState(msg);
     else if (msg.type === 'notice') this.toaster.show(msg.text);
     else if (msg.type === 'error') this.toaster.show(msg.text, true);
   }
 
+  // 保存房間狀態，更新播放清單並同步播放器。
   setState(s) {
     this.state = s;
     if (s) {
@@ -244,11 +265,13 @@ class App {
     this.player.sync();
   }
 
+  // 將目前影片播完的事件回報給伺服器。
   reportEnded(uid) {
     this.connection.send({ type: 'ended', uid });
   }
 
   // ---------- 使用者操作 ----------
+  // 綁定點歌、切歌、續播和離開頁面的操作。
   bindEvents() {
     $('#logout').onclick = () => this.logout();
     $('#resume-room').onclick = () => this.player.sync(true);

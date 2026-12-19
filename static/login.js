@@ -2,6 +2,7 @@
 const $ = (s) => document.querySelector(s);
 
 class AuthForm {
+  // 記錄預設的登入模式及表單需要操作的元素。
   constructor() {
     this.mode = 'login';
     this.tabs = document.querySelectorAll('.tabs button');
@@ -9,6 +10,7 @@ class AuthForm {
     this.submit = $('#submit');
   }
 
+  // 綁定登入與註冊分頁，並攔截表單送出事件。
   start() {
     this.tabs.forEach((b) => {
       b.onclick = () => this.setMode(b.dataset.mode);
@@ -19,6 +21,7 @@ class AuthForm {
     };
   }
 
+  // 切換表單模式、確認密碼欄位及按鈕文字。
   setMode(m) {
     this.mode = m;
     const reg = m === 'register';
@@ -32,6 +35,7 @@ class AuthForm {
     this.error.textContent = '';
   }
 
+  // 驗證輸入後送出登入或註冊請求，並處理成功與錯誤。
   async send() {
     const username = $('#username').value.trim();
     const password = $('#password').value;
@@ -64,6 +68,7 @@ class AuthForm {
   }
 
   // 從房間網址進站的人，登入後直接回到該房間。
+  // 登入後回到原網址指定的房間，或預設進入公頻。
   nextPage() {
     const room = new URLSearchParams(location.search).get('room');
     return /^[0-9]{4}$/.test(room) ? `/?room=${room}` : '/';

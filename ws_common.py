@@ -35,6 +35,7 @@ class WebSocketConnection:
     MASK_OUTGOING = False   # 子類別覆寫：客戶端送出的 frame 必須遮罩
     MAX_FRAME = None        # 子類別覆寫：單一 frame 最大長度，None 代表不限制
 
+    # 保存已連線的 socket 和握手剩餘資料，初始化收送狀態。
     def __init__(self, sock, leftover=b""):
         self.sock = sock
         self.buf = leftover                 # 已經收到、但還沒處理的位元組
@@ -44,6 +45,7 @@ class WebSocketConnection:
         self.closed = False
 
     # ---------- 接收 ----------
+    # 從接收緩衝區和 socket 讀出指定數量的位元組。
     def _recv_exact(self, n):
         """剛好收 n 個位元組（TCP 是位元組串流，一次 recv 不一定收得完）"""
         while len(self.buf) < n:
@@ -55,6 +57,7 @@ class WebSocketConnection:
         data, self.buf = self.buf[:n], self.buf[n:]
         return data
 
+    # 解析一個 WebSocket frame 的標頭與資料，必要時解除遮罩。
     def recv_frame(self):
         """
         Frame 格式：
@@ -82,6 +85,7 @@ class WebSocketConnection:
             payload = self._apply_mask(payload, mask)
         return fin, opcode, payload
 
+    # 組合分段的文字訊息，並處理中途收到的控制訊息。
     def recv_message(self):
         """收一則完整文字訊息（處理分段與控制 frame）；對方要關閉時回傳 None"""
         parts = []
@@ -101,6 +105,7 @@ class WebSocketConnection:
             if fin:
                 return b"".join(parts).decode("utf-8")
 
+    # 持續讀取文字訊息，直到收到 JSON 物件或連線關閉。
     def recv_json(self):
         """收一則 JSON 物件；格式不對的訊息直接略過。對方關閉時回傳 None"""
         while True:
@@ -116,11 +121,13 @@ class WebSocketConnection:
                 return msg
 
     # ---------- 傳送 ----------
+    # 用四個遮罩位元組覆蓋或還原 frame 的資料。
     @staticmethod
     def _apply_mask(data, mask):
         # 四個遮罩位元組循環使用，重複套用同一遮罩即可還原資料。
         return bytes(b ^ mask[i % 4] for i, b in enumerate(data))
 
+    # 按 WebSocket 格式編碼並送出單一 frame。
     def send_frame(self, opcode, payload=b""):
         """FIN=1，一個 frame 就是完整訊息；要不要遮罩由子類別的 MASK_OUTGOING 決定"""
         n = len(payload)
@@ -148,11 +155,14 @@ class WebSocketConnection:
                 self.closed = True
                 return False
 
+    # 將物件轉成 JSON 文字，透過 WebSocket 傳送。
     def send_json(self, obj):
         return self.send_frame(OP_TEXT, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
+    # 傳送一個心跳 frame 以協助檢查連線。
     def ping(self):
         return self.send_frame(OP_PING, b"hb")
 
+    # 標記連線已關閉，讓後續傳送操作停止。
     def mark_closed(self):
         self.closed = True
