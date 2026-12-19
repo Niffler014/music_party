@@ -1,11 +1,22 @@
 // YouTube 點歌台 — 前端
-// 透過 WebSocket 和伺服器溝通；伺服器每次狀態改變都會廣播完整的 state 給所有人
+// 透過 WebSocket 和伺服器溝通；伺服器會把完整的 state 廣播給同一房間的人
 const $ = (s) => document.querySelector(s);
+// 從網址讀取房號，讓重新整理和斷線重連都回到同一間。
+const roomCodes = new URLSearchParams(location.search).getAll('room');
+const roomCode = roomCodes.length === 1 && /^[0-9]{4}$/.test(roomCodes[0]) ? roomCodes[0] : '';
+const roomQuery = roomCode ? `?room=${roomCode}` : '';
+
+if (roomCode) {
+  $('#room-name').textContent = `房間 ${roomCode}`;
+  $('#public-room').hidden = false;
+}
 
 let ws = null;
 let player = null;
 let playerReady = false;
 let state = null;       // 伺服器最新廣播的狀態
+let stateReceivedAt = 0; // 收到房間進度時的本機時間
+let leavingPage = false;
 let loadedUid = null;   // 目前播放器載入的是哪一首（uid）
 
 // ---------- 登入狀態 ----------
@@ -14,7 +25,7 @@ async function checkLogin() {
   try {
     const res = await fetch('/api/me');
     if (res.status === 401) {
-      location.href = '/login.html';
+      location.href = '/login.html' + roomQuery;
       return false;
     }
     if (res.ok) $('#me').textContent = (await res.json()).user;
@@ -29,15 +40,20 @@ $('#logout').onclick = async () => {
 
 // ---------- WebSocket ----------
 function connect() {
+  if (leavingPage) return;
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws = new WebSocket(`${proto}://${location.host}/ws${roomQuery}`);
   ws.onopen = () => setStatus(true);
   ws.onclose = async () => {
+    if (leavingPage) return;
     setStatus(false);
+    state = null;
+    syncPlayer();
     // 可能是登入過期（或伺服器重開），先確認還有登入再重連
     if (await checkLogin()) setTimeout(connect, 2000);
   };
   ws.onmessage = (e) => {
+    if (leavingPage) return;
     const msg = JSON.parse(e.data);
     if (msg.type === 'state') render(msg);
     else if (msg.type === 'notice') toast(msg.text);
@@ -46,6 +62,7 @@ function connect() {
 }
 
 function send(obj) {
+  if (leavingPage) return;
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(obj));   // 不用帶名字，伺服器知道你是誰
   } else {
@@ -66,10 +83,17 @@ function onYouTubeIframeAPIReady() {
     playerVars: { autoplay: 1, playsinline: 1, rel: 0 },
     events: {
       onReady: () => { playerReady = true; syncPlayer(); },
+      onAutoplayBlocked: () => {
+        // 瀏覽器如果擋了自動播放，讓使用者手動從房間最新進度開始。
+        if (!leavingPage && state?.current) $('#resume-room').hidden = false;
+      },
       onStateChange: (e) => {
+        if (leavingPage || loadedUid === null) return;
+        if (e.data === YT.PlayerState.PLAYING) $('#resume-room').hidden = true;
         if (e.data === YT.PlayerState.ENDED) send({ type: 'ended', uid: loadedUid });
       },
       onError: () => {
+        if (leavingPage || loadedUid === null) return;
         toast('這部影片無法嵌入播放，自動跳過', true);
         send({ type: 'ended', uid: loadedUid });
       },
@@ -77,25 +101,42 @@ function onYouTubeIframeAPIReady() {
   });
 }
 
-function syncPlayer() {
-  if (!playerReady || !state) return;
-  const cur = state.current;
+function syncPlayer(resume = false) {
+  if (!playerReady || leavingPage) return;
+  const cur = state?.current;
   $('#idle').classList.toggle('hidden', !!cur);
   if (!cur) {
-    if (loadedUid !== null) player.stopVideo();
+    const hadVideo = loadedUid !== null;
     loadedUid = null;
+    $('#resume-room').hidden = true;
+    if (hadVideo) player.stopVideo();
     return;
   }
-  if (cur.uid !== loadedUid) {
+  if (resume || cur.uid !== loadedUid) {
     loadedUid = cur.uid;
-    // 中途加入的人從目前進度開始播，大家聽到的位置差不多
-    player.loadVideoById({ videoId: cur.vid, startSeconds: Math.floor(cur.elapsed) });
+    $('#resume-room').hidden = true;
+    // 若播放器還在載入，將等候時間加回伺服器提供的房間進度。
+    const startSeconds = cur.elapsed + (performance.now() - stateReceivedAt) / 1000;
+    player.loadVideoById({ videoId: cur.vid, startSeconds });
   }
 }
+
+$('#resume-room').onclick = () => syncPlayer(true);
+
+// 換頁離房時只關閉自己的連線，離開中的播放器事件不再回報給房間。
+window.addEventListener('pagehide', () => {
+  leavingPage = true;
+  if (ws) ws.close();
+});
+window.addEventListener('pageshow', (event) => {
+  // 瀏覽器上一頁可能還原舊畫面，重新進房取得最新的歌和進度。
+  if (event.persisted) location.reload();
+});
 
 // ---------- 畫面 ----------
 function render(s) {
   state = s;
+  stateReceivedAt = performance.now();
   $('#online').textContent = s.online;
   $('#count').textContent = s.queue.length;
 

@@ -19,6 +19,14 @@
 
   <main>
     <section class="stage">
+      <!-- 用網址切換房間，換頁時舊房間的播放器和連線也會關閉。 -->
+      <form id="room-form" action="/">
+        <strong id="room-name">公頻</strong>
+        <input name="room" id="room" inputmode="numeric" pattern="[0-9]{4}" maxlength="4"
+               placeholder="四位房號" aria-label="四位數字房號" autocomplete="off" required>
+        <button type="submit">加入房間</button>
+        <a id="public-room" href="/" hidden>回公頻</a>
+      </form>
       <form id="add-form">
         <input id="url" placeholder="貼上 YouTube 連結，例如 https://www.youtube.com/watch?v=..." autocomplete="off">
         <button type="submit">點歌</button>
@@ -27,6 +35,7 @@
         <div id="player"></div>
         <div id="idle" class="idle">目前沒有歌曲，快來點歌吧！</div>
       </div>
+      <button id="resume-room" type="button" hidden>從房間目前進度播放</button>
       <div class="now">
         <div>
           <div class="label">正在播放</div>

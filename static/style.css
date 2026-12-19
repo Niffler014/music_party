@@ -26,6 +26,10 @@ main {
   display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 20px;
   padding: 20px 24px; max-width: 1500px; margin: 0 auto;
 }
+/* 房間切換區在窄螢幕可以換行。 */
+#room-form { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+#room-form input { width: 100px; }
+#public-room { color: #e8e8ea; }
 #add-form { display: flex; gap: 8px; margin-bottom: 14px; }
 #add-form input { flex: 1; }
 

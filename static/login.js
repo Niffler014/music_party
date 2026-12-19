@@ -38,7 +38,9 @@ $('#auth-form').onsubmit = async (e) => {
     });
     const data = await res.json();
     if (res.ok) {
-      location.href = '/';
+      // 從房間網址進站的人，登入後直接回到該房間。
+      const room = new URLSearchParams(location.search).get('room');
+      location.href = /^[0-9]{4}$/.test(room) ? `/?room=${room}` : '/';
     } else {
       $('#error').textContent = data.error || '發生錯誤';
     }

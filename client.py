@@ -14,13 +14,14 @@ YouTube 點歌系統 — 客戶端（命令列版）
   Receiver    持續接收伺服器的廣播（播放清單、通知、錯誤），即時印在畫面上
 兩條執行緒共用同一個 socket 與同一份播放清單狀態，分別用 Lock 保護。
 
-用法：python client.py [伺服器 IP] [port]      （預設 127.0.0.1 8765）
+用法：python client.py [伺服器 IP] [port] [四位房號]      （預設 127.0.0.1 8765）
 """
 import base64
 import getpass
 import hashlib
 import json
 import os
+import re
 import socket
 import struct
 import sys
@@ -142,11 +143,13 @@ def login(host, port):
 # WebSocket：握手與 frame 的編碼 / 解碼（客戶端版本）
 # ====================================================================
 class WSClient:
-    def __init__(self, host, port, token):
+    def __init__(self, host, port, token, room_code=None):
         self.sock = socket.create_connection((host, port), timeout=10)
         self.buf = b""                      # 已經收到、但還沒處理的位元組
         self.send_lock = threading.Lock()   # 主執行緒送指令、Receiver 回 pong，可能同時送
         self.closed = False
+        # WebSocket 和 web 指令共用房號，讓瀏覽器打開同一間。
+        self.room_query = f"?room={room_code}" if room_code is not None else ""
         self._handshake(host, port, token)
         self.sock.settimeout(None)          # 握手完成後改回一直等，Receiver 會長時間等待訊息
 
@@ -156,7 +159,7 @@ class WSClient:
         Sec-WebSocket-Accept = base64( SHA1( key + GUID ) )，我們自己算一遍來驗證
         """
         key = base64.b64encode(os.urandom(16)).decode()   # 每次握手用隨機的 16 bytes
-        request = ("GET /ws HTTP/1.1\r\n"
+        request = (f"GET /ws{self.room_query} HTTP/1.1\r\n"
                    f"Host: {host}:{port}\r\n"
                    "Upgrade: websocket\r\n"
                    "Connection: Upgrade\r\n"
@@ -383,7 +386,7 @@ class App:
                 self.ws.send_json({"type": "top", "uid": song["uid"]})
                 show(f"已把「{song['title']}」移到最前面")
         elif cmd == "web":
-            url = f"http://{self.host}:{self.port}/"
+            url = f"http://{self.host}:{self.port}/{self.ws.room_query}"
             webbrowser.open(url)
             show(f"已用瀏覽器開啟 {url}")
         else:
@@ -395,11 +398,16 @@ def main():
     sys.stdout.reconfigure(errors="replace")   # 影片標題有 emoji 時 Windows 主控台不會出錯
     host = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_HOST
     port = int(sys.argv[2]) if len(sys.argv) > 2 else DEFAULT_PORT
-    show(f"YouTube 點歌系統 — 客戶端（伺服器 {host}:{port}）")
+    room_code = sys.argv[3] if len(sys.argv) > 3 else None
+    if room_code is not None and not re.fullmatch("[0-9]{4}", room_code):
+        show("房號必須是四位數字，例如 0042")
+        return
+    room_name = f"房間 {room_code}" if room_code is not None else "公頻"
+    show(f"YouTube 點歌系統 — {room_name}（伺服器 {host}:{port}）")
 
     try:
         user, token = login(host, port)
-        ws = WSClient(host, port, token)
+        ws = WSClient(host, port, token, room_code)
     except OSError as e:                       # 包含連不上、被拒絕、握手失敗
         show(f"連不上伺服器：{e}")
         return

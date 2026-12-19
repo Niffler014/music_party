@@ -160,7 +160,8 @@ class WebSocket:
 # Room：所有執行緒共享的狀態
 # ====================================================================
 class Room:
-    def __init__(self):
+    def __init__(self, reset_when_empty=False):
+        self.reset_when_empty = reset_when_empty
         self.lock = threading.Lock()
         self.clients = set()
         self.current = None      # 正在播放的歌 {uid, vid, title, by}
@@ -183,6 +184,11 @@ class Room:
             self.clients.discard(ws)
             ws.closed = True
             n = len(self.clients)
+            if n == 0 and self.reset_when_empty:
+                # 最後一人離開時清空歌單、正在播放的歌曲和進度。
+                self.queue.clear()
+                self.current = None
+                self.started_at = 0.0
         log(f"{ws.addr} 離開，線上 {n} 人")
         self.broadcast_state()
 
@@ -199,7 +205,7 @@ class Room:
         with self.lock:
             cur = None
             if self.current:
-                cur = dict(self.current, elapsed=time.time() - self.started_at)
+                cur = dict(self.current, elapsed=time.monotonic() - self.started_at)
             return {
                 "type": "state",
                 "current": cur,
@@ -214,7 +220,7 @@ class Room:
     def _play(self, song):
         """呼叫前必須已持有 self.lock"""
         self.current = song
-        self.started_at = time.time()
+        self.started_at = time.monotonic()
 
     def add(self, vid, by):
         with self.lock:
@@ -227,7 +233,7 @@ class Room:
             else:
                 self.queue.append(song)
         # 查標題要連到 YouTube，可能要等一兩秒，所以丟給背景執行緒做
-        threading.Thread(target=fetch_title, args=(song,), daemon=True,
+        threading.Thread(target=fetch_title, args=(self, song), daemon=True,
                          name=f"Title-{vid}").start()
         self.broadcast_state()
         return song
@@ -265,11 +271,24 @@ class Room:
 
     def set_title(self, song, title):
         with self.lock:
+            # 查標題期間，歌曲可能已移除或因房間清空而消失。
+            if song is not self.current and song not in self.queue:
+                return False
             song["title"] = title
         self.broadcast_state()
+        return True
 
 
-room = Room()
+rooms = {None: Room()}  # None 代表公頻，房號保留開頭的 0
+rooms_lock = threading.Lock()
+
+
+def get_room(room_code):
+    # 多人同時加入新房號時，只建立一個共用的房間。
+    with rooms_lock:
+        if room_code not in rooms:
+            rooms[room_code] = Room(reset_when_empty=True)
+        return rooms[room_code]
 
 
 # ====================================================================
@@ -384,7 +403,7 @@ def parse_video_id(text):
     return m.group(1) if m else None
 
 
-def fetch_title(song):
+def fetch_title(room, song):
     """在 Title 執行緒中執行：用 YouTube oEmbed API 取得影片標題"""
     video_url = f"https://www.youtube.com/watch?v={song['vid']}"
     api = "https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(video_url)
@@ -396,19 +415,23 @@ def fetch_title(song):
         title = None
     title = title or f"YouTube 影片 {song['vid']}"
     log(f"取得標題：{title}")
-    room.set_title(song, title)
-    room.broadcast({"type": "notice", "text": f"{song['by']} 點了「{title}」"})
+    if room.set_title(song, title):
+        room.broadcast({"type": "notice", "text": f"{song['by']} 點了「{title}」"})
 
 
 def heartbeat():
     """在 Heartbeat 執行緒中執行：定時 ping，送不出去代表連線已斷"""
     while True:
         time.sleep(HEARTBEAT_SEC)
-        with room.lock:
-            targets = list(room.clients)
-        for ws in targets:
-            if not ws.send_frame(OP_PING, b"hb"):
-                room.leave(ws)
+        # 先複製房間清單，避免 ping 時卡住正在加入新房間的人。
+        with rooms_lock:
+            active_rooms = list(rooms.values())
+        for room in active_rooms:
+            with room.lock:
+                targets = list(room.clients)
+            for ws in targets:
+                if not ws.send_frame(OP_PING, b"hb"):
+                    room.leave(ws)
 
 
 # ====================================================================
@@ -521,13 +544,17 @@ MIME = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
 
 
 def serve_static(conn, path, headers):
-    path = urllib.parse.unquote(urllib.parse.urlparse(path).path)
+    url = urllib.parse.urlparse(path)
+    path = urllib.parse.unquote(url.path)
+    # 從房間網址進站時，登入前後都保留有效的房號。
+    room_codes = urllib.parse.parse_qs(url.query, keep_blank_values=True).get("room", [])
+    suffix = f"?room={room_codes[0]}" if len(room_codes) == 1 and re.fullmatch("[0-9]{4}", room_codes[0]) else ""
     logged_in = auth.user_of(get_cookie(headers, "sid")) is not None
     if path in ("/", "/index.html") and not logged_in:
-        redirect(conn, "/login.html")
+        redirect(conn, "/login.html" + suffix)
         return
     if path == "/login.html" and logged_in:
-        redirect(conn, "/")
+        redirect(conn, "/" + suffix)
         return
     if path == "/":
         path = "/index.html"
@@ -569,7 +596,7 @@ def websocket_handshake(conn, addr, headers):
     return ws
 
 
-def handle_message(ws, msg):
+def handle_message(ws, msg, room):
     kind = msg.get("type")
     name = ws.user
     uid = msg.get("uid")
@@ -595,7 +622,7 @@ def handle_message(ws, msg):
         ws.send_json({"type": "error", "text": f"未知的指令：{kind}"})
 
 
-def ws_session(ws):
+def ws_session(ws, room):
     room.join(ws)
     try:
         while True:
@@ -607,7 +634,7 @@ def ws_session(ws):
             except ValueError:
                 continue
             if isinstance(msg, dict):
-                handle_message(ws, msg)
+                handle_message(ws, msg, room)
     except (OSError, ValueError) as e:   # 連線被重設、封包格式錯誤等
         log(f"{ws.addr} 連線結束：{e}")
     finally:
@@ -620,11 +647,22 @@ def handle_client(conn, addr):
         if not req:
             return
         method, path, headers, body = req
-        route = urllib.parse.urlparse(path).path
+        url = urllib.parse.urlparse(path)
+        route = url.path
         if headers.get("upgrade", "").lower() == "websocket":
+            if route != "/ws":
+                send_http(conn, "404 Not Found", b"404 Not Found")
+                return
+            # 每條 WebSocket 連線只屬於一個房間；省略房號就進公頻。
+            room_codes = urllib.parse.parse_qs(url.query, keep_blank_values=True).get("room")
+            if room_codes is not None and (
+                len(room_codes) != 1 or not re.fullmatch("[0-9]{4}", room_codes[0])
+            ):
+                send_http(conn, "400 Bad Request", b"room must be four digits")
+                return
             ws = websocket_handshake(conn, addr, headers)
             if ws:
-                ws_session(ws)
+                ws_session(ws, get_room(room_codes[0] if room_codes else None))
         elif route.startswith("/api/"):
             handle_api(conn, addr, method, route, headers, body)
         else:
