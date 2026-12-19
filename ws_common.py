@@ -1,0 +1,149 @@
+# 組員：姓名1 學號1、姓名2 學號2、姓名3 學號3、姓名4 學號4
+"""
+WebSocket 協定的共用部分（依 RFC 6455 手刻，不使用第三方套件）
+server.py 和 client.py 都會 import 這個檔案。
+
+類別關係（繼承）：
+  WebSocketConnection          frame 的編碼 / 解碼、分段訊息、ping/pong、close
+    ├─ ServerWebSocket         （server.py）伺服器端：送出的 frame 不加遮罩
+    └─ ClientWebSocket         （client.py）客戶端：送出的 frame 一定要加遮罩
+兩端只差在「握手方式」和「要不要遮罩」，其餘收送邏輯都寫在父類別，只寫一次。
+"""
+import base64
+import hashlib
+import json
+import os
+import struct
+import threading
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"   # RFC 6455 規定的固定字串
+
+# WebSocket opcode
+OP_TEXT, OP_CLOSE, OP_PING, OP_PONG = 0x1, 0x8, 0x9, 0xA
+
+
+def accept_key(key):
+    """握手用：Sec-WebSocket-Accept = base64( SHA1( key + GUID ) )，兩端都要算"""
+    return base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+
+
+class WebSocketConnection:
+    """
+    一條已完成握手的 WebSocket 連線。子類別只需要設定 MASK_OUTGOING，
+    並各自提供建立連線（握手）的方法。
+    """
+    MASK_OUTGOING = False   # 子類別覆寫：客戶端送出的 frame 必須遮罩
+    MAX_FRAME = None        # 子類別覆寫：單一 frame 最大長度，None 代表不限制
+
+    def __init__(self, sock, leftover=b""):
+        self.sock = sock
+        self.buf = leftover                 # 已經收到、但還沒處理的位元組
+        # 同一條連線可能同時被多條執行緒送資料（廣播、心跳、回 pong），
+        # 不加鎖的話兩個 frame 的位元組可能交錯，對方就會斷線
+        self.send_lock = threading.Lock()
+        self.closed = False
+
+    # ---------- 接收 ----------
+    def _recv_exact(self, n):
+        """剛好收 n 個位元組（TCP 是位元組串流，一次 recv 不一定收得完）"""
+        while len(self.buf) < n:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("對方關閉了連線")
+            self.buf += chunk
+        data, self.buf = self.buf[:n], self.buf[n:]
+        return data
+
+    def recv_frame(self):
+        """
+        Frame 格式：
+          byte0: FIN(1) RSV(3) opcode(4)
+          byte1: MASK(1) payload長度(7)   126 → 後面 2 bytes 是長度，127 → 後面 8 bytes
+          [遮罩金鑰 4 bytes]  客戶端送來的 frame 一定有遮罩，伺服器送來的沒有
+          payload
+        """
+        b0, b1 = self._recv_exact(2)
+        fin = bool(b0 & 0x80)
+        opcode = b0 & 0x0F
+        masked = bool(b1 & 0x80)
+        length = b1 & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", self._recv_exact(2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", self._recv_exact(8))[0]
+        if self.MAX_FRAME is not None and length > self.MAX_FRAME:
+            raise ValueError("frame 太大")
+        mask = self._recv_exact(4) if masked else b""
+        payload = self._recv_exact(length)
+        if masked:
+            payload = self._apply_mask(payload, mask)
+        return fin, opcode, payload
+
+    def recv_message(self):
+        """收一則完整文字訊息（處理分段與控制 frame）；對方要關閉時回傳 None"""
+        parts = []
+        while True:
+            fin, opcode, payload = self.recv_frame()
+            if opcode == OP_CLOSE:
+                self.send_frame(OP_CLOSE, payload[:2])   # 回應關閉
+                return None
+            if opcode == OP_PING:                        # 對方的心跳，回 pong 表示還活著
+                self.send_frame(OP_PONG, payload)
+                continue
+            if opcode == OP_PONG:
+                continue
+            parts.append(payload)
+            if fin:
+                return b"".join(parts).decode("utf-8")
+
+    def recv_json(self):
+        """收一則 JSON 物件；格式不對的訊息直接略過。對方關閉時回傳 None"""
+        while True:
+            text = self.recv_message()
+            if text is None:
+                return None
+            try:
+                msg = json.loads(text)
+            except ValueError:
+                continue
+            if isinstance(msg, dict):
+                return msg
+
+    # ---------- 傳送 ----------
+    @staticmethod
+    def _apply_mask(data, mask):
+        return bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+
+    def send_frame(self, opcode, payload=b""):
+        """FIN=1，一個 frame 就是完整訊息；要不要遮罩由子類別的 MASK_OUTGOING 決定"""
+        n = len(payload)
+        mask_bit = 0x80 if self.MASK_OUTGOING else 0
+        header = bytes([0x80 | opcode])
+        if n < 126:
+            header += bytes([mask_bit | n])
+        elif n < 65536:
+            header += bytes([mask_bit | 126]) + struct.pack("!H", n)
+        else:
+            header += bytes([mask_bit | 127]) + struct.pack("!Q", n)
+        if self.MASK_OUTGOING:
+            mask = os.urandom(4)            # 每個 frame 用新的隨機 4 bytes 遮罩
+            header += mask
+            payload = self._apply_mask(payload, mask)
+        with self.send_lock:
+            if self.closed:
+                return False
+            try:
+                self.sock.sendall(header + payload)
+                return True
+            except OSError:
+                self.closed = True
+                return False
+
+    def send_json(self, obj):
+        return self.send_frame(OP_TEXT, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+    def ping(self):
+        return self.send_frame(OP_PING, b"hb")
+
+    def mark_closed(self):
+        self.closed = True

@@ -1,156 +1,165 @@
 // YouTube 點歌台 — 前端
 // 透過 WebSocket 和伺服器溝通；伺服器會把完整的 state 廣播給同一房間的人
+//
+// 類別一覽：
+//   Room        從網址讀取房號
+//   Toaster     右下角的提示訊息
+//   Connection  WebSocket 連線，斷線時自動重連
+//   Player      包住 YouTube 播放器，依房間狀態切歌、同步進度
+//   QueueView   畫出正在播放與播放清單
+//   App         把上面的物件組起來，保存房間狀態，處理按鈕事件
 const $ = (s) => document.querySelector(s);
-// 從網址讀取房號，讓重新整理和斷線重連都回到同一間。
-const roomCodes = new URLSearchParams(location.search).getAll('room');
-const roomCode = roomCodes.length === 1 && /^[0-9]{4}$/.test(roomCodes[0]) ? roomCodes[0] : '';
-const roomQuery = roomCode ? `?room=${roomCode}` : '';
 
-if (roomCode) {
-  $('#room-name').textContent = `房間 ${roomCode}`;
-  $('#public-room').hidden = false;
+class Room {
+  constructor(search) {
+    // 從網址讀取房號，讓重新整理和斷線重連都回到同一間。
+    const codes = new URLSearchParams(search).getAll('room');
+    this.code = codes.length === 1 && /^[0-9]{4}$/.test(codes[0]) ? codes[0] : '';
+    this.query = this.code ? `?room=${this.code}` : '';
+  }
+
+  get name() {
+    return this.code ? `房間 ${this.code}` : '公頻';
+  }
 }
 
-let ws = null;
-let player = null;
-let playerReady = false;
-let state = null;       // 伺服器最新廣播的狀態
-let stateReceivedAt = 0; // 收到房間進度時的本機時間
-let leavingPage = false;
-let loadedUid = null;   // 目前播放器載入的是哪一首（uid）
+class Toaster {
+  constructor(container) {
+    this.container = container;
+  }
 
-// ---------- 登入狀態 ----------
-// 伺服器用 Cookie 認人，這裡只是把帳號名稱顯示出來；沒登入就回登入頁
-async function checkLogin() {
-  try {
-    const res = await fetch('/api/me');
-    if (res.status === 401) {
-      location.href = '/login.html' + roomQuery;
-      return false;
+  show(text, isError = false) {
+    const el = document.createElement('div');
+    el.className = 'toast' + (isError ? ' err' : '');
+    el.textContent = text;
+    this.container.append(el);
+    setTimeout(() => el.remove(), 3000);
+  }
+}
+
+class Connection {
+  constructor(app) {
+    this.app = app;
+    this.ws = null;
+  }
+
+  connect() {
+    const app = this.app;
+    if (app.leavingPage) return;
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    this.ws = new WebSocket(`${proto}://${location.host}/ws${app.room.query}`);
+    this.ws.onopen = () => this.setStatus(true);
+    this.ws.onclose = async () => {
+      if (app.leavingPage) return;
+      this.setStatus(false);
+      app.setState(null);
+      // 可能是登入過期（或伺服器重開），先確認還有登入再重連
+      if (await app.checkLogin()) setTimeout(() => this.connect(), 2000);
+    };
+    this.ws.onmessage = (e) => {
+      if (!app.leavingPage) app.onMessage(JSON.parse(e.data));
+    };
+  }
+
+  send(obj) {
+    if (this.app.leavingPage) return;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(obj));   // 不用帶名字，伺服器知道你是誰
+    } else {
+      this.app.toaster.show('尚未連上伺服器', true);
     }
-    if (res.ok) $('#me').textContent = (await res.json()).user;
-  } catch { /* 伺服器暫時連不上，等下次重連再檢查 */ }
-  return true;
-}
+  }
 
-$('#logout').onclick = async () => {
-  await fetch('/api/logout', { method: 'POST' });
-  location.href = '/login.html';
-};
+  close() {
+    if (this.ws) this.ws.close();
+  }
 
-// ---------- WebSocket ----------
-function connect() {
-  if (leavingPage) return;
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(`${proto}://${location.host}/ws${roomQuery}`);
-  ws.onopen = () => setStatus(true);
-  ws.onclose = async () => {
-    if (leavingPage) return;
-    setStatus(false);
-    state = null;
-    syncPlayer();
-    // 可能是登入過期（或伺服器重開），先確認還有登入再重連
-    if (await checkLogin()) setTimeout(connect, 2000);
-  };
-  ws.onmessage = (e) => {
-    if (leavingPage) return;
-    const msg = JSON.parse(e.data);
-    if (msg.type === 'state') render(msg);
-    else if (msg.type === 'notice') toast(msg.text);
-    else if (msg.type === 'error') toast(msg.text, true);
-  };
-}
-
-function send(obj) {
-  if (leavingPage) return;
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(obj));   // 不用帶名字，伺服器知道你是誰
-  } else {
-    toast('尚未連上伺服器', true);
+  setStatus(on) {
+    const el = $('#status');
+    el.className = 'status ' + (on ? 'on' : 'off');
+    el.textContent = on ? '已連線' : '重新連線中…';
   }
 }
 
-function setStatus(on) {
-  const el = $('#status');
-  el.className = 'status ' + (on ? 'on' : 'off');
-  el.textContent = on ? '已連線' : '重新連線中…';
-}
+class Player {
+  constructor(app) {
+    this.app = app;
+    this.yt = null;
+    this.ready = false;
+    this.loadedUid = null;   // 目前播放器載入的是哪一首（uid）
+    this.resumeButton = $('#resume-room');
+  }
 
-// ---------- YouTube 播放器 ----------
-// iframe_api 載入完成後會自動呼叫這個全域函式
-function onYouTubeIframeAPIReady() {
-  player = new YT.Player('player', {
-    playerVars: { autoplay: 1, playsinline: 1, rel: 0 },
-    events: {
-      onReady: () => { playerReady = true; syncPlayer(); },
-      onAutoplayBlocked: () => {
-        // 瀏覽器如果擋了自動播放，讓使用者手動從房間最新進度開始。
-        if (!leavingPage && state?.current) $('#resume-room').hidden = false;
+  // iframe_api 載入完成後呼叫（見檔案最後的 window.onYouTubeIframeAPIReady）
+  init() {
+    const app = this.app;
+    this.yt = new YT.Player('player', {
+      playerVars: { autoplay: 1, playsinline: 1, rel: 0 },
+      events: {
+        onReady: () => { this.ready = true; this.sync(); },
+        onAutoplayBlocked: () => {
+          // 瀏覽器如果擋了自動播放，讓使用者手動從房間最新進度開始。
+          if (!app.leavingPage && app.state?.current) this.resumeButton.hidden = false;
+        },
+        onStateChange: (e) => {
+          if (app.leavingPage || this.loadedUid === null) return;
+          if (e.data === YT.PlayerState.PLAYING) this.resumeButton.hidden = true;
+          if (e.data === YT.PlayerState.ENDED) app.reportEnded(this.loadedUid);
+        },
+        onError: () => {
+          if (app.leavingPage || this.loadedUid === null) return;
+          app.toaster.show('這部影片無法嵌入播放，自動跳過', true);
+          app.reportEnded(this.loadedUid);
+        },
       },
-      onStateChange: (e) => {
-        if (leavingPage || loadedUid === null) return;
-        if (e.data === YT.PlayerState.PLAYING) $('#resume-room').hidden = true;
-        if (e.data === YT.PlayerState.ENDED) send({ type: 'ended', uid: loadedUid });
-      },
-      onError: () => {
-        if (leavingPage || loadedUid === null) return;
-        toast('這部影片無法嵌入播放，自動跳過', true);
-        send({ type: 'ended', uid: loadedUid });
-      },
-    },
-  });
-}
-
-function syncPlayer(resume = false) {
-  if (!playerReady || leavingPage) return;
-  const cur = state?.current;
-  $('#idle').classList.toggle('hidden', !!cur);
-  if (!cur) {
-    const hadVideo = loadedUid !== null;
-    loadedUid = null;
-    $('#resume-room').hidden = true;
-    if (hadVideo) player.stopVideo();
-    return;
+    });
   }
-  if (resume || cur.uid !== loadedUid) {
-    loadedUid = cur.uid;
-    $('#resume-room').hidden = true;
-    // 若播放器還在載入，將等候時間加回伺服器提供的房間進度。
-    const startSeconds = cur.elapsed + (performance.now() - stateReceivedAt) / 1000;
-    player.loadVideoById({ videoId: cur.vid, startSeconds });
+
+  sync(resume = false) {
+    const app = this.app;
+    if (!this.ready || app.leavingPage) return;
+    const cur = app.state?.current;
+    $('#idle').classList.toggle('hidden', !!cur);
+    if (!cur) {
+      const hadVideo = this.loadedUid !== null;
+      this.loadedUid = null;
+      this.resumeButton.hidden = true;
+      if (hadVideo) this.yt.stopVideo();
+      return;
+    }
+    if (resume || cur.uid !== this.loadedUid) {
+      this.loadedUid = cur.uid;
+      this.resumeButton.hidden = true;
+      // 若播放器還在載入，將等候時間加回伺服器提供的房間進度。
+      const startSeconds = cur.elapsed + (performance.now() - app.stateReceivedAt) / 1000;
+      this.yt.loadVideoById({ videoId: cur.vid, startSeconds });
+    }
   }
 }
 
-$('#resume-room').onclick = () => syncPlayer(true);
-
-// 換頁離房時只關閉自己的連線，離開中的播放器事件不再回報給房間。
-window.addEventListener('pagehide', () => {
-  leavingPage = true;
-  if (ws) ws.close();
-});
-window.addEventListener('pageshow', (event) => {
-  // 瀏覽器上一頁可能還原舊畫面，重新進房取得最新的歌和進度。
-  if (event.persisted) location.reload();
-});
-
-// ---------- 畫面 ----------
-function render(s) {
-  state = s;
-  stateReceivedAt = performance.now();
-  $('#online').textContent = s.online;
-  $('#count').textContent = s.queue.length;
-
-  const cur = s.current;
-  $('#now-title').textContent = cur ? cur.title : '—';
-  $('#now-by').textContent = cur ? `點播：${cur.by}` : '';
-  $('#skip').disabled = !cur;
-
-  const list = $('#queue');
-  list.innerHTML = '';
-  if (s.queue.length === 0) {
-    list.innerHTML = '<li class="empty">清單是空的，貼個連結點歌吧</li>';
+class QueueView {
+  constructor(app) {
+    this.app = app;
+    this.list = $('#queue');
   }
-  s.queue.forEach((song, i) => {
+
+  render(s) {
+    $('#online').textContent = s.online;
+    $('#count').textContent = s.queue.length;
+
+    const cur = s.current;
+    $('#now-title').textContent = cur ? cur.title : '—';
+    $('#now-by').textContent = cur ? `點播：${cur.by}` : '';
+    $('#skip').disabled = !cur;
+
+    this.list.innerHTML = '';
+    if (s.queue.length === 0) {
+      this.list.innerHTML = '<li class="empty">清單是空的，貼個連結點歌吧</li>';
+    }
+    s.queue.forEach((song, i) => this.list.append(this.renderSong(song, i)));
+  }
+
+  renderSong(song, i) {
     const li = document.createElement('li');
     li.innerHTML = `
       <span class="idx">${i + 1}</span>
@@ -164,33 +173,104 @@ function render(s) {
     li.querySelector('.title').textContent = song.title;
     li.querySelector('.by').textContent = song.by;
     li.querySelectorAll('button').forEach((b) => {
-      b.onclick = () => send({ type: b.dataset.op, uid: song.uid });
+      b.onclick = () => this.app.connection.send({ type: b.dataset.op, uid: song.uid });
     });
-    list.append(li);
-  });
-
-  syncPlayer();
+    return li;
+  }
 }
 
-function toast(text, isError = false) {
-  const el = document.createElement('div');
-  el.className = 'toast' + (isError ? ' err' : '');
-  el.textContent = text;
-  $('#toasts').append(el);
-  setTimeout(() => el.remove(), 3000);
+class App {
+  constructor() {
+    this.room = new Room(location.search);
+    this.state = null;          // 伺服器最新廣播的狀態
+    this.stateReceivedAt = 0;   // 收到房間進度時的本機時間
+    this.leavingPage = false;
+    this.toaster = new Toaster($('#toasts'));
+    this.connection = new Connection(this);
+    this.player = new Player(this);
+    this.queueView = new QueueView(this);
+  }
+
+  start() {
+    if (this.room.code) {
+      $('#room-name').textContent = this.room.name;
+      $('#public-room').hidden = false;
+    }
+    this.bindEvents();
+    this.checkLogin().then((ok) => ok && this.connection.connect());
+  }
+
+  // ---------- 登入狀態 ----------
+  // 伺服器用 Cookie 認人，這裡只是把帳號名稱顯示出來；沒登入就回登入頁
+  async checkLogin() {
+    try {
+      const res = await fetch('/api/me');
+      if (res.status === 401) {
+        location.href = '/login.html' + this.room.query;
+        return false;
+      }
+      if (res.ok) $('#me').textContent = (await res.json()).user;
+    } catch { /* 伺服器暫時連不上，等下次重連再檢查 */ }
+    return true;
+  }
+
+  async logout() {
+    await fetch('/api/logout', { method: 'POST' });
+    location.href = '/login.html';
+  }
+
+  // ---------- 伺服器訊息 ----------
+  onMessage(msg) {
+    if (msg.type === 'state') this.setState(msg);
+    else if (msg.type === 'notice') this.toaster.show(msg.text);
+    else if (msg.type === 'error') this.toaster.show(msg.text, true);
+  }
+
+  setState(s) {
+    this.state = s;
+    if (s) {
+      this.stateReceivedAt = performance.now();
+      this.queueView.render(s);
+    }
+    this.player.sync();
+  }
+
+  reportEnded(uid) {
+    this.connection.send({ type: 'ended', uid });
+  }
+
+  // ---------- 使用者操作 ----------
+  bindEvents() {
+    $('#logout').onclick = () => this.logout();
+    $('#resume-room').onclick = () => this.player.sync(true);
+
+    $('#add-form').onsubmit = (e) => {
+      e.preventDefault();
+      const url = $('#url').value.trim();
+      if (!url) return;
+      this.connection.send({ type: 'add', url });
+      $('#url').value = '';
+    };
+
+    $('#skip').onclick = () => {
+      if (this.state && this.state.current) {
+        this.connection.send({ type: 'skip', uid: this.state.current.uid });
+      }
+    };
+
+    // 換頁離房時只關閉自己的連線，離開中的播放器事件不再回報給房間。
+    window.addEventListener('pagehide', () => {
+      this.leavingPage = true;
+      this.connection.close();
+    });
+    window.addEventListener('pageshow', (event) => {
+      // 瀏覽器上一頁可能還原舊畫面，重新進房取得最新的歌和進度。
+      if (event.persisted) location.reload();
+    });
+  }
 }
 
-// ---------- 事件 ----------
-$('#add-form').onsubmit = (e) => {
-  e.preventDefault();
-  const url = $('#url').value.trim();
-  if (!url) return;
-  send({ type: 'add', url });
-  $('#url').value = '';
-};
-
-$('#skip').onclick = () => {
-  if (state && state.current) send({ type: 'skip', uid: state.current.uid });
-};
-
-checkLogin().then((ok) => ok && connect());
+const app = new App();
+// YouTube iframe_api 載入完成後會自動呼叫這個全域函式
+window.onYouTubeIframeAPIReady = () => app.player.init();
+app.start();
