@@ -22,6 +22,7 @@ button { background: #ef4444; color: #fff; border-color: #ef4444; padding: 8px 1
 button:hover:not(:disabled) { background: #dc2626; }
 button:disabled { opacity: .4; cursor: default; }
 
+/* 寬螢幕把播放器和歌單排成左右兩欄。 */
 main {
   display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 20px;
   padding: 20px 24px; max-width: 1500px; margin: 0 auto;
@@ -74,6 +75,7 @@ aside h2 { margin: 0 0 12px; font-size: 16px; display: flex; align-items: center
 .toast.err { background: #7f1d1d; }
 @keyframes pop { from { opacity: 0; transform: translateY(8px); } }
 
+/* 窄螢幕改成單欄，並讓觸控裝置可以直接看到歌單按鈕。 */
 @media (max-width: 900px) {
   main { grid-template-columns: 1fr; }
   aside { height: auto; max-height: 60vh; position: static; }

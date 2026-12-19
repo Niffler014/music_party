@@ -31,6 +31,7 @@
         <input id="url" placeholder="貼上 YouTube 連結，例如 https://www.youtube.com/watch?v=..." autocomplete="off">
         <button type="submit">點歌</button>
       </form>
+      <!-- 播放器和空房提示疊在同一區，前端依目前有沒有歌曲切換顯示。 -->
       <div class="player-wrap">
         <div id="player"></div>
         <div id="idle" class="idle">目前沒有歌曲，快來點歌吧！</div>
@@ -48,6 +49,7 @@
 
     <aside>
       <h2>播放清單 <span id="count" class="badge">0</span></h2>
+      <!-- 待播項目由前端依伺服器傳來的房間狀態填入。 -->
       <ol id="queue"></ol>
     </aside>
   </main>

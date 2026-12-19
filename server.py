@@ -156,6 +156,7 @@ class Room:
         self.code = code                       # None 代表公頻
         self.reset_when_empty = reset_when_empty
         self.lock = threading.Lock()
+        # 用集合記錄房間裡的連線，同一個連線不會被重複計入在線人數。
         self.clients = set()
         self.current = None      # 正在播放的 Song
         self.started_at = 0.0    # 目前這首開始播放的時間，讓後來加入的人能同步進度
@@ -180,6 +181,7 @@ class Room:
 
     def leave(self, ws):
         with self.lock:
+            # 心跳與連線結束的流程都可能呼叫 leave，已移除的連線直接略過。
             if ws not in self.clients:
                 return
             self.clients.discard(ws)
@@ -213,6 +215,7 @@ class Room:
     def snapshot(self):
         with self.lock:
             cur = None
+            # 用單調時鐘計算已播放秒數，作業系統校正時間也不會讓進度跳動。
             if self.current:
                 cur = dict(self.current.to_dict(), elapsed=time.monotonic() - self.started_at)
             return {
@@ -238,8 +241,10 @@ class Room:
         with self.lock:
             if len(self.queue) >= MAX_QUEUE:
                 return None
+            # 即使重複點同一支影片，每次點播也有獨立的 uid，便於切歌和刪除。
             song = Song(self._next_uid, vid, by)
             self._next_uid += 1
+            # 房間閒置時立即播放；已有歌曲時才加到待播清單。
             if self.current is None:
                 self._play(song)
             else:
@@ -268,6 +273,7 @@ class Room:
             finished = self.current
             self.current = None
             if self.queue:
+                # 取出待播清單的第一首，並從這次切歌的時間重新計算進度。
                 self._play(self.queue.pop(0))
         self.broadcast_state()
         return finished
@@ -282,6 +288,7 @@ class Room:
 
     def move_top(self, uid):
         with self.lock:
+            # 先確認歌曲仍在清單中，避免用過時的 uid 移動其他歌曲。
             idx = next((i for i, s in enumerate(self.queue) if s.uid == uid), None)
             if idx is None:
                 return
@@ -303,6 +310,7 @@ class RoomManager:
 
     def __init__(self):
         self.lock = threading.Lock()
+        # 預先建立公頻。它使用預設設定，因此最後一人離開時仍保留播放狀態。
         self.rooms = {None: Room()}
 
     def get(self, code):
@@ -370,6 +378,7 @@ class Auth:
     def _too_many_fails(self, ip):
         now = time.time()
         with self.lock:
+            # 只保留時間窗口內的登入失敗紀錄，過舊的失敗不再計入。
             recent = [t for t in self.fails.get(ip, []) if now - t < FAIL_WINDOW]
             self.fails[ip] = recent
             return len(recent) >= MAX_FAILS
@@ -406,6 +415,7 @@ class Auth:
             s = self.sessions.get(token)
             if not s:
                 return None
+            # 使用 session 時順便移除這筆已到期的紀錄。
             if s[1] < time.time():
                 del self.sessions[token]
                 return None
@@ -427,6 +437,7 @@ class HttpRequest:
         self.target = target                        # 原始網址，例如 /?room=0042
         url = urllib.parse.urlparse(target)
         self.route = url.path                       # 只有路徑，例如 /
+        # 保留空值，讓房號驗證能區分未填房號與網址帶了空房號。
         self.query = urllib.parse.parse_qs(url.query, keep_blank_values=True)
         self.headers = headers                      # 標頭名稱一律轉小寫
         self.body = body
@@ -435,6 +446,7 @@ class HttpRequest:
     def read(cls, conn):
         """從 socket 讀一個 HTTP 請求；格式錯誤或太大回傳 None"""
         data = b""
+        # TCP 可能把標頭分成數段送來，讀到空行才開始分離本文。
         while b"\r\n\r\n" not in data:
             chunk = conn.recv(1024)
             if not chunk or len(data) > 8192:
@@ -457,6 +469,7 @@ class HttpRequest:
             return None
         if length < 0 or length > MAX_BODY:
             return None
+        # 第一次讀標頭時可能已收到部分本文，只補讀剩下的位元組。
         while len(body) < length:
             chunk = conn.recv(length - len(body))
             if not chunk:
@@ -624,6 +637,7 @@ class WebSocketHandler:
         user = self.auth.user_of(req.session_token)
         if not user:
             return HttpResponse("401 Unauthorized", b"login required")
+        # 先驗證身份，再依房號取得房間並把連線交給點歌工作階段。
         ws = ServerWebSocket.accept(conn, addr, key, user)
         PlayerSession(ws, self.rooms.get(codes[0] if codes else None)).run()
         return None
@@ -654,6 +668,7 @@ class PlayerSession:
                 self.dispatch(msg)
         except (OSError, ValueError) as e:   # 連線被重設、封包格式錯誤等
             log(f"{self.ws.addr} 連線結束：{e}")
+        # 正常離線或收訊出錯都要清理房間名單，再依房間設定處理空房。
         finally:
             self.room.leave(self.ws)
 
@@ -666,9 +681,11 @@ class PlayerSession:
             self.error(f"未知的指令：{kind}")
 
     def error(self, text):
+        # 指令錯誤只回給送出指令的連線。
         self.ws.send_json({"type": "error", "text": text})
 
     def on_add(self, msg):
+        # 先限制輸入長度，再從各種 YouTube 網址取出影片 ID。
         vid = YouTube.parse_video_id(str(msg.get("url", ""))[:300])
         if not vid:
             self.error("看不懂這個連結，請貼上 YouTube 影片網址")
@@ -699,6 +716,7 @@ class MusicServer:
     def __init__(self, host=HOST, port=PORT, static_dir=STATIC_DIR, users_file=USERS_FILE):
         self.host = host
         self.port = port
+        # HTTP API、網頁與 WebSocket 共享同一個登入狀態管理物件。
         self.auth = Auth(users_file)
         self.rooms = RoomManager()
         self.api = ApiHandler(self.auth)
@@ -720,6 +738,7 @@ class MusicServer:
                 except socket.timeout:
                     continue
                 conn.settimeout(None)
+                # 每個連線在獨立執行緒處理，主執行緒可以繼續接新連線。
                 threading.Thread(target=self._handle_client, args=(conn, addr), daemon=True,
                                  name=f"Client-{addr[0]}:{addr[1]}").start()
         except KeyboardInterrupt:
@@ -739,6 +758,7 @@ class MusicServer:
             req = HttpRequest.read(conn)
             if not req:
                 return
+            # 先辨識連線升級，再將一般 HTTP 請求交給 API 或靜態網頁處理。
             if req.is_websocket:
                 resp = self.websocket.handle(conn, addr, req)
             elif req.route.startswith("/api/"):

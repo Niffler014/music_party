@@ -51,6 +51,7 @@ class WebSocketConnection:
             if not chunk:
                 raise ConnectionError("對方關閉了連線")
             self.buf += chunk
+        # 取走本次需要的資料，超前讀入的位元組留給下一次解析。
         data, self.buf = self.buf[:n], self.buf[n:]
         return data
 
@@ -63,6 +64,7 @@ class WebSocketConnection:
           payload
         """
         b0, b1 = self._recv_exact(2)
+        # 最高位元用來判斷這是不是訊息的最後一段，低四位則是 frame 類型。
         fin = bool(b0 & 0x80)
         opcode = b0 & 0x0F
         masked = bool(b1 & 0x80)
@@ -71,6 +73,7 @@ class WebSocketConnection:
             length = struct.unpack("!H", self._recv_exact(2))[0]
         elif length == 127:
             length = struct.unpack("!Q", self._recv_exact(8))[0]
+        # 先檢查宣告長度，再讀入本文，避免為超過上限的 frame 繼續收資料。
         if self.MAX_FRAME is not None and length > self.MAX_FRAME:
             raise ValueError("frame 太大")
         mask = self._recv_exact(4) if masked else b""
@@ -92,7 +95,9 @@ class WebSocketConnection:
                 continue
             if opcode == OP_PONG:
                 continue
+            # 控制訊息可穿插在資料段之間；只有資料段會併入最後的文字訊息。
             parts.append(payload)
+            # 收到最後一段後才解 UTF-8，因為一個中文字可能剛好被切成兩段。
             if fin:
                 return b"".join(parts).decode("utf-8")
 
@@ -106,12 +111,14 @@ class WebSocketConnection:
                 msg = json.loads(text)
             except ValueError:
                 continue
+            # 點歌指令與房間狀態都使用 JSON 物件，其他 JSON 值略過。
             if isinstance(msg, dict):
                 return msg
 
     # ---------- 傳送 ----------
     @staticmethod
     def _apply_mask(data, mask):
+        # 四個遮罩位元組循環使用，重複套用同一遮罩即可還原資料。
         return bytes(b ^ mask[i % 4] for i, b in enumerate(data))
 
     def send_frame(self, opcode, payload=b""):
@@ -119,6 +126,7 @@ class WebSocketConnection:
         n = len(payload)
         mask_bit = 0x80 if self.MASK_OUTGOING else 0
         header = bytes([0x80 | opcode])
+        # 短訊息直接把長度放在標頭；較長的訊息用額外的 2 或 8 個位元組。
         if n < 126:
             header += bytes([mask_bit | n])
         elif n < 65536:
@@ -129,6 +137,7 @@ class WebSocketConnection:
             mask = os.urandom(4)            # 每個 frame 用新的隨機 4 bytes 遮罩
             header += mask
             payload = self._apply_mask(payload, mask)
+        # 將完整標頭與資料作為一次送出操作，避免與其他執行緒的 frame 交錯。
         with self.send_lock:
             if self.closed:
                 return False

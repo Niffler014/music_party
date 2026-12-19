@@ -25,6 +25,7 @@ class AuthForm {
     this.tabs.forEach((b) => b.classList.toggle('active', b.dataset.mode === m));
     $('#confirm-row').classList.toggle('hidden', !reg);
     $('#hint').classList.toggle('hidden', !reg);
+    // 只有註冊模式需要再次輸入密碼，切回登入時會解除必填。
     $('#confirm').required = reg;
     $('#password').autocomplete = reg ? 'new-password' : 'current-password';
     this.submit.textContent = reg ? '註冊並登入' : '登入';
@@ -38,15 +39,18 @@ class AuthForm {
       this.error.textContent = '兩次輸入的密碼不一樣';
       return;
     }
+    // 請求等待期間先停用按鈕，避免同一份表單重複送出。
     this.submit.disabled = true;
     this.error.textContent = '';
     try {
+      // 登入與註冊共用表單，API 路徑依目前的模式決定。
       const res = await fetch(`/api/${this.mode}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username, password }),
       });
       const data = await res.json();
+      // 登入成功後由瀏覽器保存伺服器回應的 Cookie，再進入公頻或指定房間。
       if (res.ok) {
         location.href = this.nextPage();
       } else {

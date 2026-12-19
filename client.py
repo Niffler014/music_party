@@ -39,6 +39,7 @@ from ws_common import WebSocketConnection, OP_CLOSE, accept_key
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+# 房號只接受 ASCII 的 0 到 9，後續用 fullmatch 檢查整串是否剛好四碼。
 ROOM_CODE_RE = re.compile("[0-9]{4}")
 
 
@@ -74,16 +75,20 @@ class HttpClient:
         用原始 socket 送一個 HTTP 請求，回傳 (狀態碼, 標頭 dict, 內容)。
         伺服器回應完會主動關閉連線（Connection: close），所以一直收到對方關閉就是完整的回應
         """
+        # Content-Length 以編碼後的位元組數計算；中文資料也能正確讀取。
         lines = [f"{method} {path} HTTP/1.1",
                  f"Host: {self.host}:{self.port}",
                  f"Content-Length: {len(body)}",
                  "Connection: close"]
         for k, v in (headers or {}).items():
             lines.append(f"{k}: {v}")
+        # HTTP 標頭的每行以 CRLF 結尾，再用一個空行隔開標頭與本文。
         request = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8") + body
 
+        # 登入請求用短連線，讀完回應後由 with 自動關閉 socket。
         with socket.create_connection((self.host, self.port), timeout=10) as s:
             s.sendall(request)
+            # 一次 recv 只保證收到一段資料，所以要累積到伺服器關閉連線。
             data = b""
             while True:
                 chunk = s.recv(4096)
@@ -95,11 +100,13 @@ class HttpClient:
 
         # 回應格式：狀態列 \r\n 標頭... \r\n\r\n 內容
         head, _, resp_body = data.partition(b"\r\n\r\n")
+        # 只把標頭轉成文字；本文先保留原始位元組，由呼叫端決定如何解碼。
         head_lines = head.decode("latin-1").split("\r\n")
         status = int(head_lines[0].split()[1])        # "HTTP/1.1 200 OK" → 200
         resp_headers = {}
         for line in head_lines[1:]:
             k, _, v = line.partition(":")
+            # HTTP 標頭名稱不分大小寫，統一轉成小寫方便查找。
             resp_headers[k.strip().lower()] = v.strip()
         return status, resp_headers, resp_body
 
@@ -116,6 +123,7 @@ class LoginPrompt:
     def parse_sid(headers):
         """從「Set-Cookie: sid=<token>; Path=/; ...」取出 token"""
         first = headers.get("set-cookie", "").split(";")[0]
+        # 只在第一個等號切開，保留 Cookie 值裡可能出現的其他等號。
         k, _, v = first.partition("=")
         return v if k.strip() == "sid" and v else None
 
@@ -138,9 +146,11 @@ class LoginPrompt:
             status, headers, resp = self.http.post_json(
                 route, {"username": username, "password": password})
             try:
+                # 空本文視為空物件；若回應不是 JSON，仍可用 HTTP 狀態碼提示失敗。
                 data = json.loads(resp.decode("utf-8") or "{}")
             except ValueError:
                 data = {}
+            # HTTP 200 和 sid 都要存在，後續才能帶著登入狀態建立 WebSocket。
             token = self.parse_sid(headers)
             if status == 200 and token:
                 user = data.get("user", username)
@@ -154,6 +164,7 @@ class LoginPrompt:
 # ====================================================================
 class ClientWebSocket(WebSocketConnection):
     """客戶端的 WebSocket：RFC 6455 規定客戶端送出的 frame 一定要用隨機 4 bytes 遮罩"""
+    # 共用的 WebSocket 基底類別會依這個設定，替送出的 frame 加遮罩。
     MASK_OUTGOING = True
 
     @classmethod
@@ -165,6 +176,7 @@ class ClientWebSocket(WebSocketConnection):
         sock = socket.create_connection((host, port), timeout=10)
         try:
             key = base64.b64encode(os.urandom(16)).decode()   # 每次握手用隨機的 16 bytes
+            # 房號放在請求網址；省略房號時，伺服器會把連線分配到公頻。
             request = (f"GET /ws{room_query} HTTP/1.1\r\n"
                        f"Host: {host}:{port}\r\n"
                        "Upgrade: websocket\r\n"
@@ -174,6 +186,7 @@ class ClientWebSocket(WebSocketConnection):
                        f"Cookie: sid={token}\r\n\r\n")   # 伺服器靠這個 Cookie 知道我們是誰
             sock.sendall(request.encode("utf-8"))
 
+            # 先收齊握手的 HTTP 標頭；標頭結尾可能分在兩次 recv。
             buf = b""
             while b"\r\n\r\n" not in buf:
                 chunk = sock.recv(1024)
@@ -183,6 +196,7 @@ class ClientWebSocket(WebSocketConnection):
             # 標頭後面可能已經接著伺服器送來的第一個 frame，交給物件之後再處理
             head, leftover = buf.split(b"\r\n\r\n", 1)
             lines = head.decode("latin-1").split("\r\n")
+            # 101 表示切換協定成功；改用切片可在狀態列缺少欄位時走同一條錯誤路徑。
             if lines[0].split()[1:2] != ["101"]:
                 raise ConnectionError("WebSocket 握手失敗：" + lines[0])
             headers = {}
@@ -191,14 +205,17 @@ class ClientWebSocket(WebSocketConnection):
                 headers[k.strip().lower()] = v.strip()
             if headers.get("sec-websocket-accept") != accept_key(key):
                 raise ConnectionError("伺服器回傳的 Sec-WebSocket-Accept 不正確")
+        # 握手中途失敗或被中斷時，先釋放 socket，再把原本的錯誤交給呼叫端。
         except BaseException:
             sock.close()
             raise
         sock.settimeout(None)          # 握手完成後改回一直等，Receiver 會長時間等待訊息
+        # 保留握手後已收到的資料，讓下一次讀取能接著解析第一個 frame。
         return cls(sock, leftover)
 
     def close(self):
         """送出 close frame（狀態碼 1000 = 正常關閉），再關掉 socket"""
+        # !H 把狀態碼寫成兩個位元組，使用網路位元組順序（高位元組在前）。
         self.send_frame(OP_CLOSE, struct.pack("!H", 1000))
         self.mark_closed()
         try:
@@ -220,7 +237,9 @@ class Playlist:
     def update(self, msg):
         """存下新的狀態，回傳 (是不是第一次收到, 正在播的歌有沒有換)"""
         cur = msg.get("current")
+        # 沒有正在播的歌時用 None，讓播完清單也能被辨識為播放狀態變更。
         new_uid = cur["uid"] if cur else None
+        # 在同一把鎖內判斷是否換歌並更新狀態，避免主執行緒讀到一半更新的資料。
         with self.lock:
             first = self.state is None
             changed = new_uid != self.playing_uid
@@ -238,12 +257,15 @@ class Playlist:
             i = int(index_text)
         except ValueError:
             return None
+        # 收到新廣播時會替換整份狀態，這裡拿到的清單仍屬於同一份快照。
         with self.lock:
             queue = self.state.get("queue", []) if self.state else []
+        # 顯示給使用者的編號從 1 開始，Python 清單索引則從 0 開始。
         return queue[i - 1] if 1 <= i <= len(queue) else None
 
     def format(self):
         with self.lock:
+            # 先在鎖內取得同一份狀態，後面組字串時就無須占住鎖。
             st = self.state
         if not st:
             return "還沒收到伺服器的資料"
@@ -253,6 +275,7 @@ class Playlist:
         queue = st.get("queue", [])
         if not queue:
             lines.append("待播清單：（空的）")
+        # 用從 1 開始的編號顯示歌曲，可直接對應 rm 和 top 的輸入。
         for i, song in enumerate(queue, 1):
             lines.append(f"  {i:>2}. {song['title']}（{song['by']}）")
         return "\n".join(lines)
@@ -291,6 +314,7 @@ class MusicClient:
                               (("rm",), self.cmd_rm),
                               (("top",), self.cmd_top),
                               (("web",), self.cmd_web)):
+            # 同一個處理方法可以有多個別名，例如 h、help 和 ?。
             for name in names:
                 self.commands[name] = method
 
@@ -301,6 +325,7 @@ class MusicClient:
     def run(self):
         Console.show(f"YouTube 點歌系統 — {self.room_name}（伺服器 {self.host}:{self.port}）")
         try:
+            # 先完成帳號登入，再用 sid 連到指定房間。兩個步驟各用一條 TCP 連線。
             self.user, token = LoginPrompt(HttpClient(self.host, self.port)).run()
             self.ws = ClientWebSocket.connect(self.host, self.port, token, self.room_query)
         except OSError as e:                       # 包含連不上、被拒絕、握手失敗
@@ -310,11 +335,13 @@ class MusicClient:
             return
 
         self.running = True
+        # 等待伺服器推播和讀取鍵盤輸入可以同時進行。
         threading.Thread(target=self.receive_loop, daemon=True, name="Receiver").start()
         Console.show(self.HELP)
         try:
             while self.running:
                 line = input("> ")
+                # 等待輸入期間可能已斷線，先確認連線狀態再處理指令。
                 if not self.running or not self.run_command(line):
                     break
         except (EOFError, KeyboardInterrupt):
@@ -329,6 +356,7 @@ class MusicClient:
         try:
             while True:
                 msg = self.ws.recv_json()
+                # recv_json 回傳 None 時代表這條連線已經結束，可以停止接收。
                 if msg is None:
                     break
                 self.on_message(msg)
@@ -341,10 +369,12 @@ class MusicClient:
     def on_message(self, msg):
         kind = msg.get("type")
         if kind == "state":
+            # state 是伺服器傳來的完整房間狀態，直接替換本機快照。
             first, changed = self.playlist.update(msg)
             cur = msg.get("current")
             if first:                      # 剛連上時印一次完整清單
                 Console.notify(self.playlist.format())
+            # 之後只在歌曲變更時提示；同一首歌單純更新標題不會被當成換歌。
             elif changed:
                 Console.notify(f"[播放] 現在播放：{cur['title']}（{cur['by']} 點的）"
                                if cur else "[播放] 播放清單已經播完了")
@@ -356,12 +386,14 @@ class MusicClient:
     # ---------- 主執行緒：指令 ----------
     def run_command(self, line):
         """處理使用者輸入的一行指令；回傳 False 代表要結束程式"""
+        # 只在第一個空格切開，保留後面完整的指令參數。
         cmd, _, arg = line.strip().partition(" ")
         cmd, arg = cmd.lower(), arg.strip()
         if not cmd:
             return True
         if cmd in ("q", "quit", "exit"):
             return False
+        # 從指令表取出對應方法，找不到時提示使用者查看 help。
         handler = self.commands.get(cmd)
         if handler:
             handler(arg)
@@ -377,11 +409,13 @@ class MusicClient:
 
     def cmd_add(self, arg):
         if arg:
+            # 把使用者輸入的網址交給伺服器解析並加入目前房間的清單。
             self.ws.send_json({"type": "add", "url": arg})
         else:
             Console.show("用法：add <YouTube 網址>")
 
     def cmd_skip(self, arg):
+        # 送出目前歌曲的 uid，避免多人同時切歌時跳過下一首。
         uid = self.playlist.current_uid()
         if uid is None:
             Console.show("目前沒有在播放的歌")
@@ -389,6 +423,7 @@ class MusicClient:
             self.ws.send_json({"type": "skip", "uid": uid})
 
     def _queue_song_or_usage(self, cmd, arg):
+        # 畫面上的順序可能改變，先把使用者輸入的編號換成歌曲資料。
         song = self.playlist.song_at(arg)
         if song is None:
             Console.show(f"用法：{cmd} <待播清單編號>，可以先用 ls 查編號")
@@ -397,16 +432,19 @@ class MusicClient:
     def cmd_rm(self, arg):
         song = self._queue_song_or_usage("rm", arg)
         if song:
+            # 送伺服器認得的 uid，讓伺服器移除指定歌曲。
             self.ws.send_json({"type": "remove", "uid": song["uid"]})
             Console.show(f"已刪除「{song['title']}」")
 
     def cmd_top(self, arg):
         song = self._queue_song_or_usage("top", arg)
         if song:
+            # 由伺服器調整指定歌曲的位置，再透過後續廣播更新清單。
             self.ws.send_json({"type": "top", "uid": song["uid"]})
             Console.show(f"已把「{song['title']}」移到最前面")
 
     def cmd_web(self, arg):
+        # 瀏覽器使用自己的登入 Cookie，因此網址只帶房號。
         url = f"http://{self.host}:{self.port}/{self.room_query}"
         webbrowser.open(url)
         Console.show(f"已用瀏覽器開啟 {url}")
@@ -416,6 +454,7 @@ def main():
     sys.stdout.reconfigure(errors="replace")   # 影片標題有 emoji 時 Windows 主控台不會出錯
     host = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_HOST
     port = int(sys.argv[2]) if len(sys.argv) > 2 else DEFAULT_PORT
+    # 房號保留為字串，讓 0042 的前導零能一路傳到伺服器。
     room_code = sys.argv[3] if len(sys.argv) > 3 else None
     if room_code is not None and not ROOM_CODE_RE.fullmatch(room_code):
         Console.show("房號必須是四位數字，例如 0042")

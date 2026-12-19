@@ -14,6 +14,7 @@ class Room {
   constructor(search) {
     // 從網址讀取房號，讓重新整理和斷線重連都回到同一間。
     const codes = new URLSearchParams(search).getAll('room');
+    // 只接受單一合法房號；沒有有效房號時使用公頻。
     this.code = codes.length === 1 && /^[0-9]{4}$/.test(codes[0]) ? codes[0] : '';
     this.query = this.code ? `?room=${this.code}` : '';
   }
@@ -31,6 +32,7 @@ class Toaster {
   show(text, isError = false) {
     const el = document.createElement('div');
     el.className = 'toast' + (isError ? ' err' : '');
+    // 把伺服器傳來的提示當純文字顯示，讓標記文字維持原樣。
     el.textContent = text;
     this.container.append(el);
     setTimeout(() => el.remove(), 3000);
@@ -46,12 +48,14 @@ class Connection {
   connect() {
     const app = this.app;
     if (app.leavingPage) return;
+    // 加密頁面使用 wss，一般 HTTP 頁面使用 ws。
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     this.ws = new WebSocket(`${proto}://${location.host}/ws${app.room.query}`);
     this.ws.onopen = () => this.setStatus(true);
     this.ws.onclose = async () => {
       if (app.leavingPage) return;
       this.setStatus(false);
+      // 斷線後讓播放器停止使用舊狀態，重連再以伺服器的進度為準。
       app.setState(null);
       // 可能是登入過期（或伺服器重開），先確認還有登入再重連
       if (await app.checkLogin()) setTimeout(() => this.connect(), 2000);
@@ -122,11 +126,13 @@ class Player {
     $('#idle').classList.toggle('hidden', !!cur);
     if (!cur) {
       const hadVideo = this.loadedUid !== null;
+      // 先清掉目前歌曲的 uid，播放器停止時觸發的事件就不會被當成播完。
       this.loadedUid = null;
       this.resumeButton.hidden = true;
       if (hadVideo) this.yt.stopVideo();
       return;
     }
+    // 只有歌曲換了或使用者手動續播時才重新載入，避免每次清單更新都中斷播放。
     if (resume || cur.uid !== this.loadedUid) {
       this.loadedUid = cur.uid;
       this.resumeButton.hidden = true;
@@ -152,6 +158,7 @@ class QueueView {
     $('#now-by').textContent = cur ? `點播：${cur.by}` : '';
     $('#skip').disabled = !cur;
 
+    // 伺服器每次都送整份歌單，因此直接用最新資料重畫列表。
     this.list.innerHTML = '';
     if (s.queue.length === 0) {
       this.list.innerHTML = '<li class="empty">清單是空的，貼個連結點歌吧</li>';
@@ -172,6 +179,7 @@ class QueueView {
     // 標題和暱稱是別人輸入的內容，用 textContent 放進去，避免 XSS
     li.querySelector('.title').textContent = song.title;
     li.querySelector('.by').textContent = song.by;
+    // 按鈕的指令來自 data-op，目標則用歌曲 uid 指定。
     li.querySelectorAll('button').forEach((b) => {
       b.onclick = () => this.app.connection.send({ type: b.dataset.op, uid: song.uid });
     });
@@ -229,6 +237,7 @@ class App {
   setState(s) {
     this.state = s;
     if (s) {
+      // 記錄本機收到狀態的時間，播放器準備好時會補算經過的秒數。
       this.stateReceivedAt = performance.now();
       this.queueView.render(s);
     }
@@ -245,6 +254,7 @@ class App {
     $('#resume-room').onclick = () => this.player.sync(true);
 
     $('#add-form').onsubmit = (e) => {
+      // 點歌時透過 WebSocket 送出資料，讓播放器繼續留在同一頁。
       e.preventDefault();
       const url = $('#url').value.trim();
       if (!url) return;
